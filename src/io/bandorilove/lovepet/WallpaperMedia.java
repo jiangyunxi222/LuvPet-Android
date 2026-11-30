@@ -12,13 +12,18 @@ import java.util.Map;
 final class WallpaperMedia {
     private static final Map<String, String> TYPES = Map.of("png", "image/png", "jpg", "image/jpeg",
             "webp", "image/webp", "mp4", "video/mp4");
-    private static final int MAX_BYTES = 64 * 1024 * 1024;
+    static final int MAX_BYTES = 64 * 1024 * 1024;
 
     static File find(Context context, String id) {
         if (!valid(id)) return null;
         for (String extension : TYPES.keySet()) {
-            File file = DesktopRuntime.media(context, id + "." + extension);
+            File file = DesktopState.media(context, id + "." + extension);
             if (file.isFile()) return file;
+            if (id.matches("[0-9a-f-]{36}-[0-9a-f]{32}")) {
+                File model = new File(context.getFilesDir(), "models/" + id.substring(0, 36));
+                file = new File(model, PortableConfig.MEDIA + id + "." + extension);
+                if (file.isFile()) return file;
+            }
         }
         return null;
     }
@@ -28,7 +33,7 @@ final class WallpaperMedia {
         return TYPES.get(name.substring(name.lastIndexOf('.') + 1));
     }
 
-    private static boolean valid(String id) { return id != null && id.matches("[a-z0-9-]{1,80}"); }
+    static boolean valid(String id) { return id != null && id.matches("[a-z0-9-]{1,80}"); }
 
     static final class Writer {
         private final Context context;
@@ -46,7 +51,7 @@ final class WallpaperMedia {
                     .map(Map.Entry::getKey).findFirst().orElse(null);
             if (extension == null) return false;
             try {
-                target = DesktopRuntime.media(context, id + "." + extension);
+                target = DesktopState.media(context, id + "." + extension);
                 Files.createDirectories(target.getParentFile().toPath());
                 pending = File.createTempFile("media-", ".pending", target.getParentFile());
                 stream = new FileOutputStream(pending);

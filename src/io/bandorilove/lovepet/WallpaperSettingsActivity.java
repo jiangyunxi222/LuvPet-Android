@@ -6,11 +6,8 @@ import android.app.WallpaperManager;
 import android.content.ActivityNotFoundException;
 import android.content.ComponentName;
 import android.content.Intent;
-import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
-import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -62,18 +59,18 @@ public final class WallpaperSettingsActivity extends Activity {
         dialog.setContentView(R.layout.wallpaper_settings_dialog);
         dialog.setTitle(R.string.wallpaper_settings);
         AppTheme colors = new AppTheme(this);
-        dialog.findViewById(R.id.wallpaper_dialog_card).setBackground(rounded(colors.surface, colors.line, 26));
+        dialog.findViewById(R.id.wallpaper_dialog_card).setBackground(colors.rounded(colors.surface, colors.line, 26));
         TextView title = dialog.findViewById(R.id.wallpaper_dialog_title);
         title.setTextColor(colors.ink);
         TextView body = dialog.findViewById(R.id.wallpaper_dialog_message);
-        body.setTextColor(colors.ink);
+        body.setTextColor(colors.muted);
         body.setText(message);
         Button picker = dialog.findViewById(R.id.wallpaper_dialog_picker);
         Button appInfo = dialog.findViewById(R.id.wallpaper_dialog_app_info);
         Button cancel = dialog.findViewById(R.id.wallpaper_dialog_cancel);
-        styleButton(picker, colors, true);
-        styleButton(appInfo, colors, false);
-        styleButton(cancel, colors, false);
+        colors.button(picker, true);
+        colors.button(appInfo, false);
+        colors.button(cancel, false);
         dialog.setOnDismissListener(ignored -> {
             if (!isChangingConfigurations()) finish();
         });
@@ -97,26 +94,7 @@ public final class WallpaperSettingsActivity extends Activity {
         window.setDimAmount(.33f);
         dialog.show();
         int width = getWindowManager().getCurrentWindowMetrics().getBounds().width();
-        window.setLayout(Math.min(width - dp(32), dp(436)), WindowManager.LayoutParams.WRAP_CONTENT);
-    }
-
-    private void styleButton(Button button, AppTheme colors, boolean primary) {
-        int fill = primary ? colors.accent : colors.surface;
-        int border = primary ? colors.accent : colors.line;
-        button.setTextColor(primary ? Color.WHITE : colors.ink);
-        button.setBackground(new RippleDrawable(ColorStateList.valueOf(0x22000000), rounded(fill, border, 24), null));
-    }
-
-    private GradientDrawable rounded(int fill, int border, int radius) {
-        GradientDrawable shape = new GradientDrawable();
-        shape.setColor(fill);
-        shape.setStroke(dp(1), border);
-        shape.setCornerRadius(dp(radius));
-        return shape;
-    }
-
-    private int dp(int size) {
-        return Math.round(size * getResources().getDisplayMetrics().density);
+        window.setLayout(Math.min(width - colors.dp(32), colors.dp(436)), WindowManager.LayoutParams.WRAP_CONTENT);
     }
 
     private boolean open(Intent intent) {

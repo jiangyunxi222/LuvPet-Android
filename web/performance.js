@@ -6,11 +6,13 @@ function matchesItemFlag(item, flag) {
   return item.flag === flag || item.aliasFlags?.includes(flag);
 }
 
-function performanceChoices(catalog, costume) {
+function performanceChoices(catalog, costume, includePrivate = true, includeArchived = false) {
   return {
     action: costume.actions || [],
     expression: costume.expressions || [],
-    voice: (catalog.voices || []).filter((item) => !item.costumeIds || item.costumeIds.includes(costume.id)),
+    voice: (catalog.voices || []).filter((item) => (includeArchived || !item.archived) &&
+      (includePrivate || !item.performanceOnly) &&
+      (!item.costumeIds || item.costumeIds.includes(costume.id))),
   };
 }
 
@@ -43,7 +45,7 @@ function updateOutfitPerformances(groups, outfit, id, group) {
   else delete groups[outfit];
 }
 
-function createPerformanceEditor({ read, save, setEnabled, onVisibility = () => {} }) {
+function createPerformanceEditor({ read, save, setEnabled, uploadVoice, saveCaption, removeVoice, onVisibility = () => {} }) {
   const dialog = document.querySelector("#performance-settings");
   const form = dialog.querySelector("form");
   const fields = form.querySelector("fieldset");
@@ -51,6 +53,10 @@ function createPerformanceEditor({ read, save, setEnabled, onVisibility = () => 
   const preset = form.elements.preset;
   const name = form.elements.presetName;
   const enabled = form.elements.enabled;
+  const voice = form.elements.voice;
+  const caption = form.elements.voiceCaption;
+  const saveVoiceCaption = dialog.querySelector("[data-save-voice-caption]");
+  const deleteVoice = dialog.querySelector("[data-delete-uploaded-voice]");
   const status = form.querySelector("[role=status]");
   const savedToast = dialog.querySelector("[data-performance-toast]");
   const optionsDialog = document.querySelector("#performance-options");
@@ -74,6 +80,13 @@ function createPerformanceEditor({ read, save, setEnabled, onVisibility = () => 
       button.firstElementChild.textContent = text;
       button.setAttribute("aria-label", button.dataset.label + "，" + text);
     }
+  }
+
+  function syncVoiceCaption() {
+    const selected = context.catalog.voices?.find(item => item.flag === voice.value && item.performanceOnly);
+    caption.value = selected?.caption || "";
+    saveVoiceCaption.hidden = !selected;
+    deleteVoice.hidden = !selected;
   }
 
   function renderOptions() {
@@ -174,6 +187,7 @@ function createPerformanceEditor({ read, save, setEnabled, onVisibility = () => 
     }
     status.textContent = missing ? "部分素材已变更，请更新这套演出。" : "";
     syncChoices();
+    syncVoiceCaption();
   }
 
   async function update(change) {
@@ -197,17 +211,34 @@ function createPerformanceEditor({ read, save, setEnabled, onVisibility = () => 
   });
   outfit.onchange = () => loadOutfit();
   preset.onchange = loadPreset;
+  voice.addEventListener("change", syncVoiceCaption);
+  dialog.querySelector("[data-upload-voice]").onclick = () => uploadVoice(context.model, caption.value.trim());
+  saveVoiceCaption.onclick = () => update(async () => {
+    const text = caption.value.trim();
+    await saveCaption(context.model, voice.value, text);
+    const item = context.catalog.voices.find(entry => entry.flag === voice.value);
+    if (item) item.caption = text;
+    status.textContent = "字幕已保存";
+  });
+  deleteVoice.onclick = () => update(async () => {
+    if (!await removeVoice(context.model, voice.value)) return;
+    const current = read();
+    const selected = preset.value;
+    context = { ...context, ...current };
+    loadOutfit(selected);
+    status.textContent = "语音已删除";
+  });
   enabled.onchange = () => update(async () => {
     const checked = enabled.checked;
     enabled.checked = context.enabled;
-    await setEnabled(context.catalog.id, checked);
+    await setEnabled(context.model, checked);
     enabled.checked = context.enabled = checked;
   });
   dialog.querySelector("[data-add-performance]").onclick = () => { loadOutfit(""); name.focus(); };
   dialog.querySelector("[data-clear-performance]").onclick = () => update(async () => {
     const [flag, id] = [outfit.value, preset.value];
     if (!id) return;
-    await save(context.catalog.id, flag, id, null);
+    await save(context.model, flag, id, null);
     updateOutfitPerformances(context.groups, flag, id, null);
     loadOutfit();
     status.textContent = "已删除这组演出。";
@@ -226,7 +257,7 @@ function createPerformanceEditor({ read, save, setEnabled, onVisibility = () => 
       const nameValue = name.value.trim();
       if (!nameValue) throw new Error("请输入演出名称。");
       const group = { name: nameValue, tracks };
-      await save(context.catalog.id, flag, id, group);
+      await save(context.model, flag, id, group);
       updateOutfitPerformances(context.groups, flag, id, group);
       loadOutfit(id);
       if (dialog.open) {
@@ -237,7 +268,7 @@ function createPerformanceEditor({ read, save, setEnabled, onVisibility = () => 
     });
   };
 
-  return () => {
+  const open = () => {
     if (dialog.open || fields.disabled) return;
     const state = read();
     const costumes = state?.catalog?.costumes.filter((item) => item.flag) || [];
@@ -250,4 +281,18 @@ function createPerformanceEditor({ read, save, setEnabled, onVisibility = () => 
     dialog.showModal();
     onVisibility();
   };
+  open.voiceImported = session => {
+    if (!dialog.open || context?.model !== session.version) return;
+    const previous = new Set((context.catalog.voices || []).map(item => item.flag));
+    const voices = session.catalog.voices;
+    context.catalog = { ...context.catalog, voices };
+    const costume = context.costumes.find(item => item.flag === outfit.value);
+    const added = voices.find(item => item.performanceOnly && !previous.has(item.flag)) || voices.at(-1);
+    fill(voice, performanceChoices(context.catalog, costume).voice, "不指定");
+    if (added) voice.value = added.flag;
+    syncChoices();
+    syncVoiceCaption();
+    status.textContent = "语音已导入，可以加入演出组";
+  };
+  return open;
 }

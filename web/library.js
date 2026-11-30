@@ -5,6 +5,11 @@
   const dialog = $("#app-library");
   const list = $("#app-library-items");
   const message = $("#app-library-message");
+  const transfer = $("#app-library-transfer");
+  const transferTitle = $("#app-library-transfer-title");
+  const transferStatus = $("#app-library-transfer-status");
+  const transferCancel = $("#app-library-transfer-cancel");
+  let workshopTransfer;
   const presetKey = "wallpaper-presets-v1";
   const saveButton = $("#scene-save-preset");
   const saveLabel = saveButton.querySelector("span");
@@ -45,7 +50,8 @@
     if (error) throw new Error(error);
   }
   function storedPresets() {
-    return JSON.parse(localStorage.getItem(presetKey) || "[]");
+    return JSON.parse(localStorage.getItem(presetKey) || "[]").filter(item =>
+      !removedModels.has(presetModel(item)));
   }
   function prioritizeLastUsed(items) {
     const id = native.lastUsedWallpaperPreset();
@@ -55,13 +61,16 @@
   function presets() { return prioritizeLastUsed(storedPresets()); }
   const presetModel = item => item.snapshot?.model || item.model;
   const presetScene = item => item.snapshot?.scene || item.layers;
-  function syncPresetIndex(items, retained = items) {
+  function presetIndex(items, retained = items) {
     const models = [...new Set(retained.map(presetModel).filter(id => /^[0-9a-f-]{36}$/.test(id)))];
     const media = [...new Set(retained.flatMap(item => presetScene(item).map(layer => layer.media).filter(Boolean)))];
     const ids = [...new Set(retained.map(item => item.id))];
     const first = items[0];
     const latest = first?.snapshot ? {...first.snapshot, presetId: first.id} : null;
-    return native.updateWallpaperPresetIndex(JSON.stringify({models, media, ids, latest}));
+    return {models, media, ids, latest};
+  }
+  function syncPresetIndex(items, retained = items) {
+    return native.updateWallpaperPresetIndex(JSON.stringify(presetIndex(items, retained)));
   }
   function writePresets(items) {
     const previous = storedPresets();
@@ -69,6 +78,12 @@
     if (!syncPresetIndex(items, [...previous, ...items])) throw new Error("无法保存壁纸配置，请检查可用空间。");
     try { localStorage.setItem(presetKey, JSON.stringify(items)); }
     catch (error) { syncPresetIndex(previous); throw error; }
+    if (!native.storeConfigurationWallpapers(JSON.stringify(items))) {
+      localStorage.setItem(presetKey, JSON.stringify(previous));
+      syncPresetIndex(previous);
+      native.storeConfigurationWallpapers(JSON.stringify(previous));
+      throw new Error("无法保存角色包内的壁纸配置，请检查可用空间。");
+    }
     if (previous.some(record => !items.some(item => item.id === record.id))) syncPresetIndex(items);
   }
   window.wallpaperPresetApplied = () => {
@@ -100,7 +115,7 @@
       if (!useCurrent) {
         item = await migratePreset(item).catch(error => { console.error(error); return item; });
         wallpaperEditorPreset = {model: presetModel(item), costume: item.snapshot?.costume ?? item.costume,
-          outfit: item.snapshot?.outfit};
+          outfit: item.snapshot?.outfit, settings: item.snapshot?.settings};
       }
       const present = (showModel) => transitionPanel(() => {
         if (showModel?.() === false) return;
@@ -118,12 +133,29 @@
     }
   }
   window.savedWallpaperUsesMedia = id => storedPresets().some(item => presetScene(item).some(layer => layer.media === id));
+  async function restoreImportedConfiguration() {
+    const incoming = await data("/imported-configuration-wallpapers");
+    if (!incoming.length) return;
+    const current = storedPresets();
+    const seen = new Set(current.map(item => item.id));
+    const added = incoming.filter(item => !seen.has(item.id));
+    if (added.length) writePresets([...added, ...current]);
+    native.acknowledgeImportedWallpapers(JSON.stringify([...new Set(incoming.map(presetModel))]));
+    if (dialog.open && requestKind === "wallpaper") await renderLibrary("wallpaper");
+  }
+  window.restoreImportedConfiguration = () => restoreImportedConfiguration().catch(error => showAppNotice(error.message));
   window.wallpaperPresetApplied();
-  try { syncPresetIndex(presets()); } catch (error) { console.error(error); }
+  try {
+    const items = presets().filter(item => native.configurationModelExists(presetModel(item)));
+    localStorage.setItem(presetKey, JSON.stringify(items));
+    syncPresetIndex(items);
+    native.storeConfigurationWallpapers(JSON.stringify(items));
+  } catch (error) { console.error(error); }
+  window.restoreImportedConfiguration();
   migratePreset().catch(console.error);
 
   async function renderModelPreview(session) {
-    const viewer = session.viewerPackage ? await viewerInteraction.load(asset("plain/viewer.json", modelBase(session))) : null;
+    const viewer = await loadRoleViewer(session);
     const { metadata } = await loadCostumeAssets(session, session.catalog.costumes[0], viewer, viewer?.select());
     const model = await PIXI.live2d.Live2DModel.from(metadata, { autoInteract: false, autoUpdate: false, motionPreload: "NONE" });
     const width = 176, height = 210;
@@ -159,6 +191,9 @@
       const key = modelPreviewKey(id);
       const cached = await sceneLayers.media(key);
       if (cached || removedModels.has(id)) return cached;
+      const cover = "/model-cover/" + encodeURIComponent(id);
+      const localCover = await fetch(cover, { method: "HEAD" }).catch(() => null);
+      if (localCover?.ok) return removedModels.has(id) ? undefined : cover;
       const preview = await renderModelPreview(session || await data("/model-record/" + encodeURIComponent(id)));
       if (!preview || removedModels.has(id)) return;
       await sceneLayers.media(key, preview);
@@ -183,12 +218,30 @@
     message.textContent = text;
     message.hidden = !text;
   }
+  function renderWorkshopTransfer() {
+    transfer.hidden = requestKind !== "model" || !workshopTransfer;
+    if (transfer.hidden) return;
+    const [title, status, canCancel] = workshopTransfer;
+    if (transferTitle.textContent !== title) transferTitle.textContent = title;
+    if (transferStatus.textContent !== status) transferStatus.textContent = status;
+    transferCancel.hidden = !canCancel;
+  }
+
+  window.setWorkshopTransfer = (job, open) => {
+    workshopTransfer = job;
+    if (open && (!dialog.open || requestKind !== "model")) renderLibrary("model");
+    else renderWorkshopTransfer();
+  };
+  transferCancel.onclick = () => native.cancelWorkshopDownload();
+
   async function renderLibrary(kind) {
     previewObserver.disconnect();
     requestKind = kind;
     const models = kind === "model";
+    renderWorkshopTransfer();
     $("#app-library-title").textContent = models ? "已导入的模型" : "已保存的壁纸";
     $("#app-library-add").hidden = !models;
+    $("#app-library-workshop").hidden = !models;
     list.replaceChildren();
     showMessage();
     if (!dialog.open) dialog.showModal();
@@ -241,16 +294,24 @@
         const remove = button("删除", "library-delete", () => {
           if (loading) return;
           showAppPrompt(null, models ? "删除模型" : "删除壁纸配置",
-            models ? "从模型记录删除「" + item.name + "」？已保存或已应用的壁纸会保留所用模型。"
+            models ? "删除「" + item.name + "」及其语音、演出组和已保存的壁纸？正在使用的同角色包动态壁纸也会退出。"
               : "删除「" + item.name + "」这条壁纸配置？",
             "删除", confirmed => {
               if (!confirmed) return;
               run(async () => {
                 if (models) {
-                  await useModel(item.id, -1, true);
+                  const records = storedPresets();
+                  const remaining = records.filter(record => presetModel(record) !== item.id);
+                  const removed = records.filter(record => presetModel(record) === item.id);
+                  const error = await callNative(request => native.deleteModelConfiguration(request, item.id,
+                    JSON.stringify(presetIndex(remaining))));
+                  if (error) throw new Error(error);
                   removedModels.add(item.id);
+                  localStorage.setItem(presetKey, JSON.stringify(remaining));
                   await sceneLayers.removeMedia(modelPreviewKey(item.id));
                   await sceneLayers.removeMedia("model-preview:" + item.id);
+                  sceneLayers.releaseUnusedMedia(removed.flatMap(record => presetScene(record).map(layer => layer.media)));
+                  for (const record of removed) await sceneLayers.removeMedia("wallpaper-preview:" + record.id);
                   if (item.active) await refreshModel();
                 } else {
                   writePresets(presets().filter(record => record.id !== item.id));
@@ -262,7 +323,19 @@
               });
             });
         });
-        row.append(image, select, remove);
+        const actions = document.createElement("div");
+        actions.className = "library-item-actions";
+        if (models && item.available) {
+          actions.append(button("导出", "library-delete", () => {
+            if (loading) return;
+            showAppPrompt(null, "导出角色包", "", "带 LuvPet 配置", (_confirmed, choice) => {
+              if (choice === "alternate") run(() => exportModel(item, "base"));
+              if (choice === "confirm") run(() => exportModel(item, "config"));
+            }, "通用底包");
+          }));
+        }
+        actions.append(remove);
+        row.append(image, select, actions);
         list.append(row);
       }
     } catch (error) {
@@ -270,16 +343,33 @@
     }
   }
 
+  async function exportModel(item, format) {
+    if (format === "base") {
+      native.exportConfiguration(item.id, "[]", item.name, format);
+      return;
+    }
+    const records = [];
+    for (const record of storedPresets().filter(record => presetModel(record) === item.id)) {
+      const upgraded = await migratePreset(record);
+      if (!upgraded.snapshot) throw new Error("有壁纸配置无法读取，请先检查该壁纸。");
+      await sceneLayers.cacheConfigurationMedia(upgraded.snapshot);
+      records.push(upgraded);
+    }
+    native.exportConfiguration(item.id, JSON.stringify(records), item.name, format);
+  }
+
   async function run(action) {
     if (loading) return;
     loading = true;
     showMessage();
     $("#app-library-add").disabled = true;
+    $("#app-library-workshop").disabled = true;
     try { await action(); }
     catch (error) { showMessage(error.message); }
     finally {
       loading = false;
       $("#app-library-add").disabled = false;
+      $("#app-library-workshop").disabled = false;
     }
   }
 
@@ -296,6 +386,8 @@
     syncAppModalVisibility();
   });
   $("#app-library-add").onclick = () => { dialog.close(); native.pickModel(); };
+  $("#welcome-workshop").onclick = () => native.openWorkshop();
+  $("#app-library-workshop").onclick = () => { dialog.close(); native.openWorkshop(); };
 
   async function fadeSaveLabel(text) {
     saveLabelAnimation?.cancel();

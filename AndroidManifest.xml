@@ -24,6 +24,10 @@
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.HOME" />
         </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
     </queries>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
@@ -40,6 +44,8 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity android:name=".WorkshopActivity" android:exported="false"
+            android:label="@string/workshop_title" android:windowSoftInputMode="adjustResize" />
         <activity android:name=".WallpaperSettingsActivity" android:exported="true"
             android:theme="@style/WallpaperSettingsTheme"
             android:label="@string/wallpaper_settings" android:icon="@drawable/wallpaper_settings_icon" />

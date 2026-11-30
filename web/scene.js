@@ -4,8 +4,17 @@
   if (pet) return;
   const key = "wallpaper-scene-v1";
   const materialPlacement = { scale: 1, x: 0, y: 0, rotation: 0 };
-  const characterPlacement = { ...materialPlacement, scale: .82, y: -.04 };
+  const characterPlacement = { ...materialPlacement, scale: .82, y: -.04, useModelPlacement: true };
   const starOpacity = .65;
+  const minScale = .3, maxScale = 32;
+  const scaleInput = $("#scene-scale");
+  const scaleSteps = Number(scaleInput.max);
+  const logScaleRange = Math.log(maxScale / minScale);
+  const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+  function finiteOffset(value) {
+    const offset = Number(value);
+    return Number.isFinite(offset) ? offset : 0;
+  }
   const base = () => ({ id: "background", kind: "background", name: "默认背景", color: "default", opacity: 1, visible: true, ...materialPlacement });
   const isBase = layer => layer.id === "background";
   const defaults = () => [
@@ -38,15 +47,18 @@
     if (!Array.isArray(saved) || saved.length > 12 || saved.filter(layer => layer?.kind === "character").length !== 1) return defaults();
     const ids = new Set(["background"]);
     const content = saved.filter(layer => {
-      if (!layer || ids.has(layer.id) || !["character", "background", "image", "video", "effect"].includes(layer.kind)) return false;
+      if (!layer || ids.has(layer.id) || !["character", "background", "image", "video", "effect", "widget"].includes(layer.kind)) return false;
       if (layer.kind === "effect" && !effectNames[layer.effect]) return false;
+      if (layer.kind === "widget" && layer.widget !== "clock") return false;
       ids.add(layer.id); return true;
     });
     // Reserve room for the character if a scene from an older build omitted the base.
     if (content.length > 11) content.splice(content.findIndex(layer => layer.kind !== "character"), 1);
-    return [base(), ...content.map(layer => ({
-      ...layer, rotation: Number.isFinite(layer.rotation) ? wrapRotation(layer.rotation) : 0,
-    }))];
+    return [base(), ...content.map(layer => {
+      const scale = Number.isFinite(layer.scale) ? clamp(layer.scale, minScale, maxScale) : 1;
+      return { ...layer, scale, x: finiteOffset(layer.x), y: finiteOffset(layer.y),
+        rotation: Number.isFinite(layer.rotation) ? wrapRotation(layer.rotation) : 0 };
+    })];
   }
   let layers, draftSettings = null, editorDraft, savedInEditor;
   let returningFromPreset = false;
@@ -56,11 +68,16 @@
   } catch { layers = defaults(); }
   let selected = "character", visible = true, engine;
   const nodes = new Map(), urls = new Map();
-  const effects = new Map();
+  const effects = new Map(), panoramas = new Map(), clocks = new Map();
+  const clockFormat = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
+  const followPageKey = "wallpaper-follow-page", rippleKey = "wallpaper-touch-ripple";
+  let desktopOffset = 0;
   const identifier = () => Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
   const host = $("#scene-layers");
   const tiltToggle = $("#scene-tilt");
   const gazeToggle = $("#scene-gaze");
+  const settingsTilt = $("#settings-tilt");
+  const settingsGaze = $("#settings-gaze");
   function updateTiltPreview() {
     if (wallpaper) return;
     const classes = document.documentElement.classList;
@@ -75,6 +92,12 @@
     host.classList.toggle("tilt-background", active);
     if (!active) shiftBackground(0, 0);
   }
+  function shiftDesktopPage(offset) {
+    desktopOffset = native.desktopSetting(followPageKey) === "true" ? offset : 0;
+    host.classList.toggle("follow-desktop-page", Boolean(desktopOffset));
+    host.style.setProperty("--wallpaper-page-x", `${-desktopOffset * 4}%`);
+    if (panoramas.size) render();
+  }
   const database = !wallpaper && new Promise((resolve, reject) => {
     const request = indexedDB.open("wallpaper-media", 1);
     request.onupgradeneeded = () => request.result.createObjectStore("files");
@@ -82,14 +105,15 @@
     request.onerror = () => reject(request.error);
   });
   function media(id, value) {
-    if (wallpaper) return fetch("/wallpaper-media/" + encodeURIComponent(id)).then(res => res.ok ? res.blob() : null);
+    const readNative = () => fetch("/wallpaper-media/" + encodeURIComponent(id)).then(res => res.ok ? res.blob() : null);
+    if (wallpaper) return readNative();
     return database.then(db => new Promise((resolve, reject) => {
       const tx = db.transaction("files", value ? "readwrite" : "readonly");
       const store = tx.objectStore("files");
       const request = value ? store.put(value, id) : store.get(id);
       tx.oncomplete = () => resolve(request.result);
       tx.onabort = tx.onerror = () => reject(tx.error || Error("素材保存失败"));
-    }));
+    })).then(result => !value && !result && native.hasWallpaperMedia(id) ? readNative() : result);
   }
   function removeMedia(id) {
     native.removeWallpaperMedia(id);
@@ -198,8 +222,9 @@
       setSceneCharacterTransform(layer);
       return;
     }
-    node.classList.toggle("scene-tilt", layer.kind !== "effect");
-    node.style.transform = "translate(" + layer.x * 100 + "%," + layer.y * 100 + "%) rotate(" + layer.rotation + "deg) scale(" + layer.scale + ")";
+    node.classList.toggle("scene-tilt", layer.kind !== "effect" && layer.kind !== "widget" && !layer.panorama);
+    node.style.transform = layer.panorama ? "none" :
+      "translate(" + layer.x * 100 + "%," + layer.y * 100 + "%) rotate(" + layer.rotation + "deg) scale(" + layer.scale + ")";
   }
   function particleOptions(type) {
     const particles = {
@@ -304,10 +329,12 @@
     }
   }
   function render() {
-    const alive = new Set(layers.map(layer => layer.id));
+    const alive = new Map(layers.map(layer => [layer.id, `${layer.kind}:${layer.media ?? ""}:${Boolean(layer.panorama)}`]));
     for (const [id, node] of nodes) {
-      if (alive.has(id)) continue;
+      if (alive.get(id) === node.dataset.source) continue;
       if (node instanceof HTMLVideoElement) { node.pause(); node.removeAttribute("src"); node.load(); }
+      panoramas.get(id)?.dispose(); panoramas.delete(id);
+      clearInterval(clocks.get(id)); clocks.delete(id);
       effects.get(id)?.destroy(); effects.delete(id);
       node.remove(); nodes.delete(id);
       if (urls.has(id)) { URL.revokeObjectURL(urls.get(id)); urls.delete(id); }
@@ -315,14 +342,15 @@
     const panelPreview = !wallpaper && !document.documentElement.classList.contains("immersive-preview");
     // Keep scene materials behind the character on the model panel.
     const drawOrder = panelPreview ? [
-      ...layers.filter(layer => layer.kind !== "character" && layer.kind !== "effect"),
-      ...layers.filter(layer => layer.kind === "character" || layer.kind === "effect"),
+      ...layers.filter(layer => !["character", "effect", "widget"].includes(layer.kind)),
+      ...layers.filter(layer => ["character", "effect", "widget"].includes(layer.kind)),
     ] : layers;
     drawOrder.forEach((layer, index) => {
       if (layer.kind === "character") { applyNode(layer, $("#canvas"), index, panelPreview); return; }
       let node = nodes.get(layer.id);
       if (!node) {
-        node = document.createElement(layer.kind === "video" ? "video" : layer.kind === "image" ? "img" : "div");
+        node = document.createElement(layer.panorama ? "div" : layer.kind === "video" ? "video" : layer.kind === "image" ? "img" : "div");
+        node.dataset.source = alive.get(layer.id);
         node.className = "scene-layer";
         nodes.set(layer.id, node);
         host.append(node);
@@ -330,19 +358,27 @@
           node.id = "particles-" + layer.id;
           makeParticles(node, layer);
         }
-        if (layer.kind === "video") {
+        if (layer.kind === "widget") {
+          const content = document.createElement("span");
+          content.className = "scene-clock";
+          node.append(content);
+        }
+        if (layer.kind === "video" && !layer.panorama) {
           node.muted = true; node.loop = true; node.playsInline = true;
         }
         if (layer.media) {
           const unavailable = () => {
             if (nodes.get(layer.id) === node) sceneFailure("图片或视频读取失败，请重新添加。");
           };
-          node.onerror = unavailable;
+          if (layer.panorama) panoramas.set(layer.id, window.createPanoramaLayer(node, layer.kind === "video", unavailable));
+          else node.onerror = unavailable;
           media(layer.media).then(blob => {
             if (!blob) return unavailable();
             if (nodes.get(layer.id) !== node) return;
             const url = URL.createObjectURL(blob);
-            urls.set(layer.id, url); node.src = url;
+            urls.set(layer.id, url);
+            if (layer.panorama) { panoramas.get(layer.id).src = url; return; }
+            node.src = url;
             if (layer.kind === "video" && visible && layer.visible) node.play().catch(() => {
               if (nodes.get(layer.id) === node && node.error) sceneFailure("此视频格式暂时无法播放。");
             });
@@ -351,8 +387,18 @@
       }
       if (layer.kind === "background") node.style.background = palettes[layer.color]?.[1] || palettes.default[1];
       applyNode(layer, node, index);
+      panoramas.get(layer.id)?.update({ ...layer, x: layer.x + desktopOffset * .15 }, visible && layer.visible);
+      if (layer.kind === "widget") {
+        if (visible && layer.visible && !clocks.has(layer.id)) {
+          const update = () => { node.firstChild.textContent = clockFormat.format(new Date()); };
+          update();
+          clocks.set(layer.id, setInterval(update, 1000));
+        } else if ((!visible || !layer.visible) && clocks.has(layer.id)) {
+          clearInterval(clocks.get(layer.id)); clocks.delete(layer.id);
+        }
+      }
       if (layer.kind === "effect") syncEffect(layer);
-      if (layer.kind === "video") {
+      if (layer.kind === "video" && !layer.panorama) {
         if (visible && layer.visible) node.play().catch(() => {});
         else node.pause();
       }
@@ -364,14 +410,24 @@
     render();
   }
   function current() { return layers.find(layer => layer.id === selected) || layers[0]; }
-  function editSelected() {
+  function editSelected(activeAxis) {
     const layer = current();
     $("#scene-selected").textContent = layer.name;
-    for (const [name, value] of [["opacity", layer.opacity * 100], ["scale", layer.scale * 100], ["x", layer.x * 100], ["y", layer.y * 100]]) {
-      $("#scene-" + name).value = Math.round(value);
+    $("#scene-opacity").value = Math.round(layer.opacity * 100);
+    for (const axis of ["x", "y"]) {
+      if (axis === activeAxis) continue;
+      const input = $("#scene-" + axis);
+      const position = Math.round(layer[axis] * 100);
+      const limit = Math.max(80, Math.ceil(layer.scale * 50), Math.ceil((Math.abs(position) + 25) / 25) * 25);
+      input.min = -limit;
+      input.max = limit;
+      input.value = position;
     }
+    const scaleLabel = Math.round(layer.scale * 100) + "%";
+    scaleInput.value = Math.round(Math.log(layer.scale / minScale) / logScaleRange * scaleSteps);
+    scaleInput.setAttribute("aria-valuetext", scaleLabel);
     $("#scene-opacity-value").textContent = Math.round(layer.opacity * 100) + "%";
-    $("#scene-scale-value").textContent = Math.round(layer.scale * 100) + "%";
+    $("#scene-scale-value").textContent = scaleLabel;
     $("#scene-rotation").value = Math.round(layer.rotation);
     $("#scene-rotation-value").textContent = Math.round(layer.rotation) + "°";
     $("#scene-rotation-row").hidden = $("#scene-scale-row").hidden = $(".scene-position").hidden = layer.kind === "background";
@@ -419,9 +475,14 @@
   }
   function update() { save(); render(); drawStack(); }
   function syncConfiguration() {
-    tiltToggle.disabled = !native.hasWallpaperTilt();
-    tiltToggle.checked = !tiltToggle.disabled && (draftSettings ? draftSettings["wallpaper-tilt"] === "true" : native.wallpaperTiltEnabled());
-    gazeToggle.checked = draftSettings ? draftSettings["wallpaper-gaze"] !== "false" : native.wallpaperGazeEnabled();
+    tiltToggle.disabled = settingsTilt.disabled = !native.hasWallpaperTilt();
+    settingsTilt.checked = !settingsTilt.disabled && native.wallpaperTiltEnabled();
+    settingsGaze.checked = native.wallpaperGazeEnabled();
+    tiltToggle.checked = !tiltToggle.disabled && (draftSettings ? draftSettings["wallpaper-tilt"] === "true" : settingsTilt.checked);
+    gazeToggle.checked = draftSettings ? draftSettings["wallpaper-gaze"] !== "false" : settingsGaze.checked;
+    for (const [selector, key] of [["#scene-follow-page", followPageKey], ["#scene-touch-ripple", rippleKey]]) {
+      $(selector).checked = (draftSettings ? draftSettings[key] : native.desktopSetting(key)) === "true";
+    }
   }
   function changeConfiguration(toggle, saveDefault, failure) {
     if (editorDraft) {
@@ -429,9 +490,10 @@
       return;
     }
     if (!saveDefault(toggle.checked)) {
-      syncConfiguration();
-      sceneFailure(failure);
+      if (settings.open) showAppNotice(failure);
+      else sceneFailure(failure);
     }
+    syncConfiguration();
     updateTiltPreview();
   }
   function openEditor() {
@@ -465,8 +527,16 @@
     };
     updatePanelOpacity();
     syncConfiguration();
-    tiltToggle.onchange = () => changeConfiguration(tiltToggle, enabled => native.setWallpaperTiltEnabled(enabled), "无法保存背景微动设置。");
-    gazeToggle.onchange = () => changeConfiguration(gazeToggle, enabled => native.setWallpaperGazeEnabled(enabled), "无法保存视线跟随设置。");
+    for (const toggle of [tiltToggle, settingsTilt]) {
+      toggle.onchange = () => changeConfiguration(toggle, enabled => native.setWallpaperTiltEnabled(enabled), "无法保存背景微动设置。");
+    }
+    for (const toggle of [gazeToggle, settingsGaze]) {
+      toggle.onchange = () => changeConfiguration(toggle, enabled => native.setWallpaperGazeEnabled(enabled), "无法保存视线跟随设置。");
+    }
+    for (const [selector, key] of [["#scene-follow-page", followPageKey], ["#scene-touch-ripple", rippleKey]]) {
+      const toggle = $(selector);
+      toggle.onchange = () => changeConfiguration(toggle, enabled => native.setDesktopSetting(key, String(enabled)), "无法保存壁纸设置。");
+    }
   }
   async function closeEditor(keepEditor = false, animate = false) {
     if (returningFromPreset) return;
@@ -536,26 +606,41 @@
   $("#scene-preview").onclick = () => {
     if (!editorDraft) setScenePreview(!document.documentElement.classList.contains("scene-preview"));
   };
-  for (const name of ["opacity", "scale", "x", "y"]) {
+  scaleInput.oninput = () => {
+    const layer = current();
+    if (editorDraft || isBase(layer)) return;
+    const progress = scaleInput.valueAsNumber / scaleSteps;
+    layer.scale = progress === 1 ? maxScale : minScale * Math.exp(progress * logScaleRange);
+    render(); editSelected();
+  };
+  scaleInput.onchange = save;
+  for (const name of ["opacity", "x", "y"]) {
     $("#scene-" + name).oninput = (event) => {
-      if (editorDraft || isBase(current())) return;
-      current()[name] = event.target.valueAsNumber / 100;
-      render(); editSelected();
+      const layer = current();
+      if (editorDraft || isBase(layer)) return;
+      const value = event.target.valueAsNumber / 100;
+      if (!Number.isFinite(value)) return;
+      layer[name] = value;
+      render(); editSelected(name);
     };
-    $("#scene-" + name).onchange = save;
+    $("#scene-" + name).onchange = () => { editSelected(); save(); };
   }
 
   function sliderRotation(angle, drag, now) {
-    const alignment = Math.floor(angle / 90 + .5) * 90;
-    const distance = Math.abs(angle - alignment);
-    const crossed = (drag.previous < alignment && angle > alignment) || (drag.previous > alignment && angle < alignment);
+    const previous = drag.previous;
     drag.previous = angle;
+    if (drag.alignment !== undefined && now < drag.holdUntil) return drag.alignment;
+    const forward = angle > previous;
+    const boundary = forward ? (Math.floor(previous / 90) + 1) * 90 : (Math.ceil(previous / 90) - 1) * 90;
+    const crossed = forward ? angle >= boundary : angle < previous && angle <= boundary;
+    const alignment = crossed ? boundary : Math.floor(angle / 90 + .5) * 90;
     if (drag.alignment !== undefined && Math.abs(angle - drag.alignment) > 12) drag.alignment = undefined;
-    if (drag.alignment === undefined && (distance <= 4 || (crossed && distance <= 12))) {
+    if (drag.alignment === undefined && (crossed || Math.abs(angle - alignment) <= 4)) {
       drag.alignment = alignment;
       drag.holdUntil = now + 300;
+      return alignment;
     }
-    return drag.alignment !== undefined && now < drag.holdUntil ? drag.alignment : angle;
+    return angle;
   }
 
   const rotationSlider = $("#scene-rotation");
@@ -610,7 +695,9 @@
   };
   // Keep the framebuffer size steady during gestures.
   const stage = $("#stage"), fingers = new Map();
-  let gesture, threeFinger, previousThreeTap, firstPressedAt;
+  let gesture, threeFinger, previousThreeTap, firstPressedAt, portraitScroll;
+  const portraitPanel = matchMedia("(orientation: portrait), (max-width: 619px)");
+  let placementLocked;
   let moving = false, changed = false, tapMoved = false, suppressClick = false;
   function centerOf(points) {
     const center = { x: 0, y: 0 };
@@ -631,8 +718,11 @@
   }
   function paintGestureLayer(layer) {
     changed = true;
-    const node = layer.kind === "character" ? $("#canvas") : nodes.get(layer.id);
-    if (node) applyNode(layer, node, layers.indexOf(layer));
+    if (layer.kind === "character") setSceneCharacterTransform(layer);
+    else {
+      const node = nodes.get(layer.id);
+      if (node) applyNode(layer, node, layers.indexOf(layer));
+    }
     if (layer === current() && !$("#scene-editor").hidden) editSelected();
   }
   function captureGesture() {
@@ -665,14 +755,38 @@
   stage.addEventListener("pointerdown", event => {
     const root = document.documentElement;
     const editing = root.classList.contains("scene-edit") && !root.classList.contains("scene-preview");
-    if (wallpaper || editorDraft || !root.classList.contains("immersive-preview") || !view.model || !$("#loading").hidden
+    if (wallpaper || editorDraft || !view.model || !$("#loading").hidden
+        || event.target.closest("#spine-appearance")
         || (!fingers.size && ((editing && isBase(current())) || event.target.closest("#caption, #pet-menu, button")))) return;
     if (event.pointerType === "mouse" && event.button !== 0) return;
     if (!fingers.size) {
       changed = tapMoved = suppressClick = false;
       firstPressedAt = event.timeStamp;
+      placementLocked = previewGesturesLocked();
+      if (placementLocked && event.pointerType === "touch") {
+        startViewerItem(event.pointerId, event.clientX, event.clientY);
+      }
+      const page = document.scrollingElement;
+      // The preview canvas owns touch gestures. Hand an upward swipe to the page until the preview docks.
+      if (event.pointerType === "touch" && portraitPanel.matches && root.classList.contains("app-panel") &&
+          !root.classList.contains("immersive-preview") && !root.classList.contains("scene-edit") && !viewerItemPress &&
+          page.scrollHeight - page.clientHeight - page.scrollTop > 1) {
+        portraitScroll = { id: event.pointerId, top: page.scrollTop, claimed: false };
+      }
+    } else {
+      cancelViewerItem();
     }
     fingers.set(event.pointerId, { x: event.clientX, y: event.clientY, downX: event.clientX, downY: event.clientY });
+    if (portraitScroll?.claimed) return;
+    if (fingers.size > 1) portraitScroll = null;
+    if (placementLocked) {
+      if (viewerItemPress?.active) captureGesture();
+      if (fingers.size >= 2) {
+        captureGesture();
+        event.stopPropagation();
+      }
+      return;
+    }
     if (threeFinger) {
       threeFinger.canceled = true;
     } else if (fingers.size === 3) {
@@ -688,10 +802,40 @@
   }, { capture: true });
   stage.addEventListener("pointermove", event => {
     const finger = fingers.get(event.pointerId);
-    if (!finger || !gesture) return;
+    if (!finger) return;
     const point = { ...finger, x: event.clientX, y: event.clientY };
     fingers.set(event.pointerId, point);
-    if (Math.hypot(point.x - point.downX, point.y - point.downY) > 12) tapMoved = true;
+    const distanceFromPress = Math.hypot(point.x - point.downX, point.y - point.downY);
+    if (distanceFromPress > 12) tapMoved = true;
+    if (portraitScroll) {
+      if (portraitScroll.id !== event.pointerId) return;
+      const dy = point.downY - point.y;
+      if (!portraitScroll.claimed) {
+        if (distanceFromPress < 10) return;
+        if (dy > Math.abs(point.x - point.downX) * 1.2) {
+          portraitScroll.claimed = true;
+          captureGesture();
+          spinePointer.cancel(event);
+        } else {
+          portraitScroll = null;
+        }
+      }
+      if (portraitScroll) {
+        document.scrollingElement.scrollTop = portraitScroll.top + dy;
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+    }
+    if (placementLocked) {
+      const claimed = moveViewerItem(event.pointerId, event.clientX, event.clientY);
+      if (!moving && (claimed || distanceFromPress >= 8)) captureGesture();
+      if (moving) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+      return;
+    }
     if (threeFinger) {
       event.preventDefault();
       event.stopPropagation();
@@ -711,17 +855,24 @@
     event.preventDefault();
     event.stopPropagation();
     const distance = points.length === 2 ? Math.hypot(points[0].x - points[1].x, points[0].y - points[1].y) : 0;
-    const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
-    layer.scale = clamp(gesture.scale * (gesture.distance > 0 ? distance / gesture.distance : 1), .3, 3);
+    layer.scale = clamp(gesture.scale * (gesture.distance > 0 ? distance / gesture.distance : 1), minScale, maxScale);
     const ratio = layer.scale / gesture.scale;
-    layer.x = clamp((center.x - bounds.left - bounds.width / 2 - (gesture.center.x - bounds.left - bounds.width / 2 - gesture.x * bounds.width) * ratio) / bounds.width, -.8, .8);
-    layer.y = clamp((center.y - bounds.top - bounds.height / 2 - (gesture.center.y - bounds.top - bounds.height / 2 - gesture.y * bounds.height) * ratio) / bounds.height, -.8, .8);
+    const offsetX = (center.x - bounds.left) / bounds.width - .5;
+    const offsetY = (center.y - bounds.top) / bounds.height - .5;
+    const anchorX = (gesture.center.x - bounds.left) / bounds.width - .5;
+    const anchorY = (gesture.center.y - bounds.top) / bounds.height - .5;
+    layer.x = offsetX + (gesture.x - anchorX) * ratio;
+    layer.y = offsetY + (gesture.y - anchorY) * ratio;
     paintGestureLayer(layer);
   }, { capture: true });
   function endGesture(event) {
     if (event.type === "lostpointercapture" && event.target !== stage) return;
     const finger = fingers.get(event.pointerId);
     if (!finger) return;
+    if (event.type === "pointerup" && viewerItemPress?.id === event.pointerId) {
+      moveViewerItem(event.pointerId, event.clientX, event.clientY);
+    }
+    if (finishViewerItem(event.pointerId, event.type !== "pointerup")) suppressClick = true;
     if (threeFinger) {
       if (event.type !== "pointerup") threeFinger.canceled = true;
       if (Math.hypot(event.clientX - finger.downX, event.clientY - finger.downY) > 12) tapMoved = true;
@@ -729,12 +880,14 @@
       threeFinger.released = true;
     }
     fingers.delete(event.pointerId);
+    if (portraitScroll?.claimed && fingers.size) return;
+    portraitScroll = null;
     if (fingers.size) {
       if (fingers.size === 2 && threeFinger?.rotating && !threeFinger.canceled) {
         // Keep the current rotation and rebase the pinch to the two remaining fingers.
         threeFinger = previousThreeTap = null;
       }
-      if (!threeFinger) beginGesture();
+      if (!threeFinger && !placementLocked) beginGesture();
       return;
     }
     const chord = threeFinger;
@@ -757,24 +910,34 @@
   window.addEventListener("pointerup", endGesture, { capture: true });
   window.addEventListener("pointercancel", endGesture, { capture: true });
   stage.addEventListener("lostpointercapture", endGesture, { capture: true });
-  for (const type of ["image", "video"]) {
+  for (const type of ["image", "video", "panorama"]) {
     const picker = $("#scene-" + type + "-file");
     $("#scene-add-" + type).onclick = () => picker.click();
     picker.onchange = (event) => importMedia(event, type);
   }
+  $("#scene-add-clock").onclick = () => {
+    if (layers.length >= 12) return message("最多可放置 12 个图层。");
+    const id = identifier();
+    layers.push({ ...materialPlacement, id, kind: "widget", widget: "clock", name: "数字时钟", y: -.28,
+      opacity: 1, visible: true });
+    selected = id; update(); message();
+  };
   async function importMedia(event, type) {
     const file = event.target.files[0];
     event.target.value = "";
     if (!file) return;
     if (layers.length >= 12) return message("最多可放置 12 个图层。");
-    const supported = type === "video" ? file.type === "video/mp4" : ["image/png", "image/jpeg", "image/webp"].includes(file.type);
+    const isVideo = file.type === "video/mp4";
+    const isImage = ["image/png", "image/jpeg", "image/webp"].includes(file.type);
+    const supported = type === "video" ? isVideo : type === "image" ? isImage : isVideo || isImage;
     if (!supported) return message(type === "video" ? "请选择 MP4 视频。" : "请选择 PNG、JPG 或 WebP 图片。");
     if (file.size > 64 * 1024 * 1024) return message("单个素材请控制在 64 MB 以内。");
     const id = identifier();
     try {
       const contents = new Blob([await file.arrayBuffer()], {type: file.type});
       await media(id, contents);
-      const layer = { id, media: id, kind: file.type.startsWith("video/") ? "video" : "image", name: file.name, opacity: 1, visible: true, ...materialPlacement };
+      const layer = { id, media: id, kind: isVideo ? "video" : "image", panorama: type === "panorama",
+        name: file.name, opacity: 1, visible: true, ...materialPlacement };
       layers.splice(Math.max(1, layers.findIndex(item => item.kind === "character")), 0, layer);
       selected = id; update(); message();
     } catch (error) {
@@ -821,7 +984,8 @@
     return layers.every(layer => {
       if (!layer.visible || layer.opacity <= 0 || !layer.media) return true;
       const node = nodes.get(layer.id);
-      return layer.kind === "video" ? node?.readyState >= 2 : node?.complete && node.naturalWidth > 0;
+      return layer.panorama ? panoramas.get(layer.id)?.ready :
+        layer.kind === "video" ? node?.readyState >= 2 : node?.complete && node.naturalWidth > 0;
     });
   }
   function waitForSceneFrame() {
@@ -839,10 +1003,44 @@
   }
   window.sceneLayers = {
     render, setVisible, get layers() { return JSON.parse(JSON.stringify(layers)); }, open: () => transitionPanel(openEditor, waitForSceneFrame),
+    selectCharacterModel(model, previous) {
+      if (wallpaper || editorDraft) return;
+      try {
+        previous ||= localStorage.getItem(key + "-character-model");
+        localStorage.setItem(key + "-character-model", model);
+      } catch { /* The live renderer still tracks model changes. */ }
+      if (!previous || previous === model) return;
+      if (threeFinger?.frame) cancelAnimationFrame(threeFinger.frame);
+      cancelViewerItem();
+      portraitScroll = gesture = threeFinger = previousThreeTap = null;
+      for (const id of [...fingers.keys()]) {
+        fingers.delete(id);
+        if (stage.hasPointerCapture(id)) stage.releasePointerCapture(id);
+      }
+      if (moving) view.app?.setScenePinching(false);
+      moving = suppressClick = changed = false;
+      const layer = layers.find(item => item.kind === "character");
+      Object.assign(layer, characterPlacement);
+      setSceneCharacterTransform(layer);
+      if (!$("#scene-editor").hidden && layer === current()) editSelected();
+      save();
+    },
     get savedPreviewOpen() { return Boolean(editorDraft); },
     get wallpaperTheme() { return draftSettings && document.documentElement.classList.contains("scene-edit") ? draftSettings.theme ?? null : undefined; },
     ignoreGestureClick: (event) => suppressClick && event.detail > 0,
-    setTiltActive, shiftBackground, updateTiltPreview,
+    setTiltActive, shiftBackground, shiftDesktopPage, updateTiltPreview,
+    tapEffect(x, y) {
+      if ((draftSettings ? draftSettings[rippleKey] : native.desktopSetting(rippleKey)) !== "true") return;
+      if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+      if (host.querySelectorAll(".wallpaper-touch-ripple").length >= 8) return;
+      const ring = document.createElement("span");
+      ring.className = "wallpaper-touch-ripple";
+      ring.style.left = `${x * 100}%`;
+      ring.style.top = `${y * 100}%`;
+      host.append(ring);
+      ring.addEventListener("animationend", () => ring.remove(), { once: true });
+      setTimeout(() => ring.remove(), 650);
+    },
     mediaReady, waitForSceneFrame,
     media, removeMedia, releaseUnusedMedia, missingMedia, openSavedConfiguration, captureConfiguration, cacheConfigurationMedia,
     noteSavedConfiguration(item) {

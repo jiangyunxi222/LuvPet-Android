@@ -3,19 +3,36 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>LovePet</title>
+  <title>LuvPet</title>
   <link rel="icon" href="/favicon.svg">
   <link rel="stylesheet" href="/style.css">
   <script defer src="/performance.js"></script>
   <script defer src="/theme.js"></script>
+  <script defer src="/role-touch.js"></script>
   <script defer src="/viewer-interaction.js"></script>
+  <script defer src="/viewer-menu.js"></script>
+  <script defer src="/viewer-parameters.js"></script>
+  <script defer src="/viewer-runtime.js"></script>
+  <script defer src="/spine-workshop.js"></script>
+  <script defer src="/playback-scheduler.js"></script>
   <script defer src="/app.js"></script>
+  <script defer src="/panorama.js"></script>
   <script defer src="/scene.js"></script>
   <script defer src="/library.js"></script>
 </head>
 <body>
+  <svg class="preview-icon-definitions" width="0" height="0" aria-hidden="true">
+    <defs>
+      <g id="gesture-lock-body">
+        <rect x="5" y="11" width="14" height="10" rx="2.5"/>
+        <path d="M12 15.5v1.5"/>
+      </g>
+      <path id="gesture-lock-open" d="M8 11V7a4 4 0 0 1 7.5-2"/>
+      <path id="gesture-lock-closed" d="M8 11V7a4 4 0 0 1 8 0v4"/>
+    </defs>
+  </svg>
   <header id="toolbar">
-    <div class="brand"><img src="/favicon.svg" alt=""><span>LovePet</span></div>
+    <div class="brand"><img src="/favicon.svg" alt=""><span>LuvPet</span></div>
     <div class="toolbar-actions">
       <button id="replace" aria-label="更换模型" title="更换模型" hidden>
         <svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
@@ -37,9 +54,9 @@
     <section id="welcome" hidden>
       <div class="welcome-card">
         <img src="/favicon.svg" alt="">
-        <h1>导入模型</h1>
         <div class="welcome-actions">
-          <button id="choose">选择模型</button>
+          <button id="choose">导入模型</button>
+          <button id="welcome-workshop">创意工坊</button>
           <button id="welcome-models">模型记录</button>
           <button id="welcome-wallpaper">退出壁纸</button>
         </div>
@@ -48,8 +65,15 @@
     <p id="status" role="status" hidden></p>
     <section id="player" hidden>
       <div class="title-row">
-        <div class="character-heading"><p id="source"></p><h1 id="name"></h1></div>
+        <div class="character-heading"><h1 id="name"></h1></div>
         <div class="pet-actions" role="group" aria-label="预览开关">
+          <button id="fullscreen-gesture-shortcut" class="gesture-lock-shortcut" type="button" aria-label="手势锁定" aria-pressed="false">
+            <svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <use href="#gesture-lock-body"/>
+              <use class="preview-lock-open" href="#gesture-lock-open"/>
+              <use class="preview-lock-closed" href="#gesture-lock-closed"/>
+            </svg>
+          </button>
           <button id="toggle" type="button" aria-label="桌宠" aria-pressed="false" disabled>
             <svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24">
               <path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"
@@ -70,38 +94,53 @@
         <div id="scene-layers" aria-hidden="true"></div>
         <div id="canvas" aria-label="Live2D 模型预览"></div>
         <canvas id="scene-touch-frames" aria-hidden="true" hidden></canvas>
+        <button id="preview-gesture-shortcut" class="gesture-lock-shortcut" type="button" aria-label="手势锁定" aria-pressed="false">
+          <svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <use href="#gesture-lock-body"/>
+            <use class="preview-lock-open" href="#gesture-lock-open"/>
+            <use class="preview-lock-closed" href="#gesture-lock-closed"/>
+          </svg>
+        </button>
         <p id="loading" role="status" hidden>正在加载模型…</p>
         <p id="caption" hidden></p>
+        <details id="spine-appearance" class="spine-appearance" hidden>
+          <summary>插槽调整</summary>
+          <div data-spine-appearance></div>
+        </details>
       </div>
       <section id="controls" aria-label="角色控制" hidden>
-        <nav aria-label="角色内容">
-          <button data-tab="action" aria-pressed="true">动作</button>
-          <button data-tab="expression" aria-pressed="false">表情</button>
-          <button data-tab="costume" aria-pressed="false">衣装</button>
-          <button data-tab="voice" aria-pressed="false">语音</button>
-        </nav>
-        <div class="filters">
-          <div class="filter-search">
-            <span class="filter-search-icon" aria-hidden="true"></span>
-            <input id="filter" type="search" placeholder="搜索动作" aria-label="搜索当前列表">
-          </div>
-          <div class="filter-actions" role="group" aria-label="列表操作">
-            <button id="favorites" aria-pressed="false" aria-label="只看收藏">♡</button>
-            <button id="loop" aria-pressed="false" aria-label="循环当前列表">
-              <svg class="filter-action-icon" aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M17 3l4 4-4 4M21 7H7a4 4 0 0 0-4 4v1M7 21l-4-4 4-4M3 17h14a4 4 0 0 0 4-4v-1"/>
-              </svg>
-            </button>
-            <button id="reset" aria-label="恢复待机">
-              <svg class="filter-action-icon" aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
-                <circle cx="12" cy="12" r="8.75"/>
-                <circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/>
-              </svg>
-            </button>
+        <div class="control-tools">
+          <nav aria-label="角色内容">
+            <button data-tab="action" aria-pressed="true">动作</button>
+            <button data-tab="expression" aria-pressed="false">表情</button>
+            <button data-tab="costume" aria-pressed="false">衣装</button>
+            <button data-tab="voice" aria-pressed="false">语音</button>
+          </nav>
+          <div class="filters">
+            <div class="filter-search">
+              <span class="filter-search-icon" aria-hidden="true"></span>
+              <input id="filter" type="search" placeholder="搜索动作" aria-label="搜索当前列表">
+            </div>
+            <div class="filter-actions" role="group" aria-label="列表操作">
+              <button id="favorites" aria-pressed="false" aria-label="只看收藏">♡</button>
+              <button id="loop" aria-pressed="false" aria-label="循环当前列表">
+                <svg class="filter-action-icon" aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M17 3l4 4-4 4M21 7H7a4 4 0 0 0-4 4v1M7 21l-4-4 4-4M3 17h14a4 4 0 0 0 4-4v-1"/>
+                </svg>
+              </button>
+              <button id="reset" aria-label="恢复待机">
+                <svg class="filter-action-icon" aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
+                  <circle cx="12" cy="12" r="8.75"/>
+                  <circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/>
+                </svg>
+              </button>
+            </div>
           </div>
         </div>
-        <ul id="items"></ul>
-        <p id="empty" hidden>没有匹配的项目</p>
+        <div id="role-list">
+          <ul id="items"></ul>
+          <p id="empty" hidden>没有匹配的项目</p>
+        </div>
       </section>
     </section>
   </main>
@@ -117,6 +156,7 @@
       <button id="open-performance" class="scene-entry" type="button" aria-haspopup="dialog" aria-controls="performance-settings" hidden><span>演出设置</span><span aria-hidden="true">›</span></button>
       <button id="open-permissions" class="scene-entry" aria-haspopup="dialog"><span>权限配置</span><span aria-hidden="true">›</span></button>
       <button id="open-diagnostics" class="scene-entry" type="button" aria-haspopup="dialog" aria-controls="runtime-diagnostics"><span>运行诊断</span><span aria-hidden="true">›</span></button>
+      <button id="open-workshop-birthday" class="scene-entry" type="button" aria-haspopup="dialog" aria-controls="workshop-birthday-settings"><span>工坊生日</span><small id="workshop-birthday-value">未设置</small><span aria-hidden="true">›</span></button>
       <fieldset class="placement-options">
         <legend>桌宠显示位置</legend>
         <label class="placement-option">
@@ -127,6 +167,11 @@
           <input type="radio" name="pet-placement" id="mode-home" value="home">
           <span>在主屏幕显示</span>
         </label>
+          <label class="placement-option">
+            <input type="radio" name="pet-placement" id="mode-apps" value="apps">
+            <span>指定应用显示</span>
+          </label>
+          <button type="button" id="edit-pet-apps" class="placement-option" hidden>选择应用</button>
       </fieldset>
       <div id="usage-access" role="status" hidden>
         <p>请开启「使用情况访问」。</p>
@@ -138,14 +183,29 @@
           <input type="checkbox" id="pure-preview-toggle" role="switch">
           <span class="switch-track" aria-hidden="true"></span>
         </label>
+        <label class="settings-switch">
+          <strong>手势锁定</strong>
+          <input type="checkbox" id="preview-gesture-lock" role="switch">
+          <span class="switch-track" aria-hidden="true"></span>
+        </label>
         <label class="settings-switch" id="favorite-interactions-row" hidden>
           <strong>互动收藏</strong>
           <input type="checkbox" id="favorite-interactions" role="switch">
           <span class="switch-track" aria-hidden="true"></span>
         </label>
         <label class="settings-switch">
-          <strong>触控菜单</strong>
+          <strong>快捷菜单</strong>
           <input type="checkbox" id="touch-menu" role="switch" checked>
+          <span class="switch-track" aria-hidden="true"></span>
+        </label>
+        <label class="settings-switch">
+          <strong>角色菜单</strong>
+          <input type="checkbox" id="native-menu" role="switch" checked>
+          <span class="switch-track" aria-hidden="true"></span>
+        </label>
+        <label class="settings-switch">
+          <strong>触控边框</strong>
+          <input type="checkbox" id="preview-show-touch-frames" role="switch">
           <span class="switch-track" aria-hidden="true"></span>
         </label>
         <label class="settings-switch">
@@ -153,8 +213,37 @@
           <input type="checkbox" id="caption-cards" role="switch" checked>
           <span class="switch-track" aria-hidden="true"></span>
         </label>
+        <label class="settings-switch">
+          <strong>视线跟随</strong>
+          <input type="checkbox" id="settings-gaze" role="switch">
+          <span class="switch-track" aria-hidden="true"></span>
+        </label>
+        <label class="settings-switch">
+          <strong>背景微动</strong>
+          <input type="checkbox" id="settings-tilt" role="switch">
+          <span class="switch-track" aria-hidden="true"></span>
+        </label>
       </div>
     </div>
+  </dialog>
+  <dialog id="workshop-birthday-settings" aria-labelledby="workshop-birthday-title">
+    <header class="settings-heading">
+      <img src="/favicon.svg" alt="">
+      <h2 id="workshop-birthday-title">工坊生日</h2>
+      <form method="dialog"><button class="dialog-close" aria-label="关闭工坊生日" autofocus>×</button></form>
+    </header>
+    <form id="workshop-birthday-form" class="settings-content" novalidate>
+      <p class="settings-description">支持生日互动的工坊模型会在这一天解锁对应动作。只保存月和日，信息存于本机。</p>
+      <div class="birthday-fields">
+        <label class="performance-field">月份<input class="field-input" name="month" type="text" inputmode="numeric" maxlength="2" autocomplete="off" placeholder="01"></label>
+        <label class="performance-field">日期<input class="field-input" name="day" type="text" inputmode="numeric" maxlength="2" autocomplete="off" placeholder="01"></label>
+      </div>
+      <p id="workshop-birthday-error" class="form-error" role="alert" hidden></p>
+      <div class="prompt-actions">
+        <button id="clear-workshop-birthday" type="button">清除</button>
+        <button class="primary" type="submit">保存</button>
+      </div>
+    </form>
   </dialog>
   <dialog id="performance-settings" aria-labelledby="performance-title">
     <header class="settings-heading">
@@ -165,7 +254,7 @@
     <form class="settings-content">
       <fieldset class="performance-fields">
         <label class="settings-switch">
-          <span><strong>演出模式</strong><small>点上身依次播放当前衣装的演出</small></span>
+          <span><strong>演出模式</strong><small>点原菜单区域播放演出，没有演出组时也不弹菜单</small></span>
           <input name="enabled" type="checkbox" role="switch">
           <span class="switch-track" aria-hidden="true"></span>
         </label>
@@ -178,6 +267,12 @@
         <div class="performance-field"><label for="performance-action">动作</label><select name="action" hidden></select><button id="performance-action" type="button" class="performance-choice" data-performance-choose="action" data-label="动作" aria-haspopup="dialog" aria-controls="performance-options"><span></span></button></div>
         <div class="performance-field"><label for="performance-expression">表情</label><select name="expression" hidden></select><button id="performance-expression" type="button" class="performance-choice" data-performance-choose="expression" data-label="表情" aria-haspopup="dialog" aria-controls="performance-options"><span></span></button></div>
         <div class="performance-field"><label for="performance-voice">语音</label><select name="voice" hidden></select><button id="performance-voice" type="button" class="performance-choice" data-performance-choose="voice" data-label="语音" aria-haspopup="dialog" aria-controls="performance-options"><span></span></button></div>
+        <label class="performance-field">语音字幕<input name="voiceCaption" maxlength="500"></label>
+        <div class="performance-voice-actions">
+          <button type="button" data-upload-voice>上传语音</button>
+          <button type="button" data-save-voice-caption hidden>保存字幕</button>
+          <button type="button" data-delete-uploaded-voice hidden>删除语音</button>
+        </div>
         <p role="status" class="performance-status"></p>
         <div class="performance-actions">
           <button type="button" data-clear-performance>删除这组</button>
@@ -254,9 +349,19 @@
       <button class="library-close" aria-label="关闭" autofocus>×</button>
     </header>
     <div class="settings-content">
+      <div class="library-transfer" id="app-library-transfer" hidden>
+        <div>
+          <strong id="app-library-transfer-title"></strong>
+          <small id="app-library-transfer-status" role="status"></small>
+        </div>
+        <button type="button" id="app-library-transfer-cancel">取消下载</button>
+      </div>
       <ul id="app-library-items"></ul>
       <p id="app-library-message" role="status" hidden></p>
-      <button id="app-library-add" class="primary" hidden>导入新模型</button>
+      <div class="library-import-actions">
+        <button id="app-library-workshop" hidden>创意工坊</button>
+        <button id="app-library-add" class="primary" hidden>导入模型</button>
+      </div>
     </div>
   </dialog>
   <p id="app-notice" role="status" hidden></p>
@@ -277,11 +382,14 @@
       <div class="scene-add">
         <button id="scene-add-image">＋ 图片</button>
         <button id="scene-add-video">＋ 视频</button>
+        <button id="scene-add-panorama">＋ 全景</button>
+        <button id="scene-add-clock">＋ 时钟</button>
         <button id="scene-add-effect">＋ 特效</button>
       </div>
       <div id="scene-choices" hidden><p id="scene-choices-title"></p><div id="scene-choice-grid"></div></div>
       <input id="scene-image-file" type="file" accept="image/png,image/jpeg,image/webp" hidden>
       <input id="scene-video-file" type="file" accept="video/mp4" hidden>
+      <input id="scene-panorama-file" type="file" accept="image/png,image/jpeg,image/webp,video/mp4" hidden>
       </details>
       <details id="scene-stack-section" class="scene-section" open>
       <summary>图层排序</summary>
@@ -293,7 +401,7 @@
         <legend id="scene-selected">角色</legend>
         <p id="scene-base-note" hidden>原来的角色背景固定保留在底层。添加图片或视频即可覆盖，删除后自动恢复。</p>
         <label id="scene-opacity-row">透明度<input id="scene-opacity" type="range" min="0" max="100"><output id="scene-opacity-value"></output></label>
-        <label id="scene-scale-row">大小<input id="scene-scale" type="range" min="30" max="300"><output id="scene-scale-value"></output></label>
+        <label id="scene-scale-row">大小<input id="scene-scale" type="range" min="0" max="1000"><output id="scene-scale-value"></output></label>
         <label id="scene-rotation-row">旋转<input id="scene-rotation" type="range" min="-180" max="180" step="1"><output id="scene-rotation-value"></output></label>
         <div class="scene-position">
           <label>左右<input id="scene-x" type="range" min="-80" max="80"></label>
@@ -315,8 +423,28 @@
             <span class="switch-track" aria-hidden="true"></span>
           </label>
           <label class="settings-switch">
-            <strong>触控边框</strong>
-            <input type="checkbox" id="scene-show-touch-frames" role="switch">
+            <strong>背景随页</strong>
+            <input type="checkbox" id="scene-follow-page" role="switch">
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+          <label class="settings-switch">
+            <strong>触碰涟漪</strong>
+            <input type="checkbox" id="scene-touch-ripple" role="switch">
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+          <label class="settings-switch">
+            <strong>快捷菜单</strong>
+            <input type="checkbox" id="scene-touch-menu" role="switch">
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+          <label class="settings-switch">
+            <strong>角色菜单</strong>
+            <input type="checkbox" id="scene-native-menu" role="switch" checked>
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+          <label class="settings-switch">
+            <strong>显示字幕</strong>
+            <input type="checkbox" id="scene-caption-cards" role="switch">
             <span class="switch-track" aria-hidden="true"></span>
           </label>
         </div>
@@ -331,6 +459,25 @@
       <button id="scene-apply" class="primary">应用壁纸</button>
     </div>
   </section>
+  <dialog id="pet-app-picker" aria-labelledby="pet-app-picker-title">
+    <header class="settings-heading">
+      <img src="/favicon.svg" alt=""><h2 id="pet-app-picker-title">选择应用</h2>
+      <form method="dialog"><button class="dialog-close" aria-label="关闭应用选择" autofocus>×</button></form>
+    </header>
+    <form method="dialog" class="settings-content pet-app-picker-content">
+      <div id="pet-app-access" hidden>
+        <p>开启使用情况访问后，桌宠可在所选应用显示。</p>
+        <button id="pet-app-grant" type="button">去设置</button>
+      </div>
+      <div class="filter-search">
+        <span class="filter-search-icon" aria-hidden="true"></span>
+        <input type="search" id="pet-app-search" placeholder="搜索应用" aria-label="搜索应用">
+      </div>
+      <div id="pet-app-list"></div>
+      <p id="pet-app-empty" role="status" hidden>没有匹配的应用</p>
+      <button type="submit" value="save" id="save-pet-apps" class="primary">保存</button>
+    </form>
+  </dialog>
   <button id="pet-menu-button" aria-label="桌宠菜单" hidden>⋯</button>
   <div id="pet-menu" aria-label="桌宠菜单" hidden>
     <button id="close-pet-menu">关闭菜单</button>
@@ -340,11 +487,13 @@
     <button data-loop="voice">循环语音</button>
     <button data-loop="costume">循环换装</button>
     <button id="pet-reset">恢复待机</button>
+    <button id="pet-placement-lock" aria-label="锁定桌宠" aria-pressed="false" hidden>锁定桌宠</button>
     <button id="exit-pet">退出桌宠</button>
   </div>
-  <dialog id="theme-settings" class="voice-dialog" aria-labelledby="theme-title">
-    <div class="dialog-heading theme-heading"><h2 id="theme-title">主题配色</h2><button id="theme-close" class="dialog-close" type="button" aria-label="关闭主题配色" autofocus>×</button></div>
-    <div id="theme-grid"></div>
+  <div id="viewer-menu" aria-label="角色菜单" hidden></div>
+  <dialog id="theme-settings" aria-labelledby="theme-title">
+    <header class="settings-heading"><img src="/favicon.svg" alt=""><h2 id="theme-title">主题配色</h2><button id="theme-close" class="dialog-close" type="button" aria-label="关闭主题配色" autofocus>×</button></header>
+    <div id="theme-grid" class="settings-content"></div>
   </dialog>
 </body>
 </html>

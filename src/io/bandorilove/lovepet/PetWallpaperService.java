@@ -1,5 +1,6 @@
 package io.bandorilove.lovepet;
 
+import android.app.KeyguardManager;
 import android.app.Presentation;
 import android.app.WallpaperManager;
 import android.hardware.display.DisplayManager;
@@ -11,6 +12,7 @@ import android.os.SystemClock;
 import android.service.wallpaper.WallpaperService;
 import android.util.Log;
 import android.view.LayoutInflater;
+import android.view.Display;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.View;
@@ -78,12 +80,15 @@ public final class PetWallpaperService extends WallpaperService {
         private int displayWidth;
         private int displayHeight;
         private boolean visible;
+        private float pageOffset;
         private boolean rendererVisible;
         private boolean destroyed;
         private boolean gazeEnabled;
         private boolean tapInterrupted;
         private int gazePointer = -1;
         private float downX, downY, gazeX, gazeY;
+        private float petGazeX, petGazeY;
+        private PetService gazePet;
         private long suppressTapUntil;
         private long nextRendererRetryAt;
 
@@ -125,7 +130,7 @@ public final class PetWallpaperService extends WallpaperService {
         private void createRenderer() {
             try {
                 display = getSystemService(DisplayManager.class).createVirtualDisplay(
-                        "BandoriLovePet wallpaper", surfaceWidth, surfaceHeight, getResources().getDisplayMetrics().densityDpi,
+                        "LuvPet wallpaper", surfaceWidth, surfaceHeight, getResources().getDisplayMetrics().densityDpi,
                         getSurfaceHolder().getSurface(), DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
                                 | DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION);
                 if (display == null) throw new IllegalStateException("Wallpaper display unavailable");
@@ -170,6 +175,7 @@ public final class PetWallpaperService extends WallpaperService {
                 renderer.onWallpaperFrameReady(() -> showLiveFrame(renderer));
                 content.addView(renderer.view(), 0, new FrameLayout.LayoutParams(-1, -1));
                 renderer.loadWallpaper(isPreview());
+                renderer.setWallpaperOffset(pageOffset);
                 gazeEnabled = renderer.wallpaperGazeEnabled();
                 rendererVisible = visible && surfaceWidth > 0;
                 renderer.wallpaperVisible(rendererVisible);
@@ -233,6 +239,13 @@ public final class PetWallpaperService extends WallpaperService {
             }
         }
 
+        @Override public void onOffsetsChanged(float x, float y, float xStep, float yStep, int xPixels, int yPixels) {
+            float next = xStep > 0 && Float.isFinite(x) ? Math.max(-1, Math.min(1, x * 2 - 1)) : 0;
+            if (Math.abs(next - pageOffset) < .003f) return;
+            pageOffset = next;
+            if (player != null) player.setWallpaperOffset(pageOffset);
+        }
+
         @Override public void onTouchEvent(MotionEvent event) {
             if (player == null || !visible || surfaceWidth <= 0) return;
             if (isPreview()) {
@@ -243,26 +256,39 @@ public final class PetWallpaperService extends WallpaperService {
             }
             switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
-                    endGaze(false);
+                    endGaze(true);
                     suppressTapUntil = 0;
                     tapInterrupted = false;
                     gazePointer = event.getPointerId(0);
                     downX = gazeX = event.getX();
                     downY = gazeY = event.getY();
-                    updateGaze();
+                    player.wallpaperPointer("down", downX, downY, gazeEnabled);
+                    petGazeX = event.getRawX();
+                    petGazeY = event.getRawY();
+                    if (getDisplayContext().getDisplay().getDisplayId() == Display.DEFAULT_DISPLAY
+                            && !getSystemService(KeyguardManager.class).isKeyguardLocked()) {
+                        gazePet = PetService.startHomeTouchGaze(petGazeX, petGazeY);
+                    }
                     break;
                 case MotionEvent.ACTION_MOVE:
                     int index = event.findPointerIndex(gazePointer);
                     if (index < 0) return;
                     gazeX = event.getX(index);
                     gazeY = event.getY(index);
+                    petGazeX = event.getRawX(index);
+                    petGazeY = event.getRawY(index);
                     float dx = gazeX - downX, dy = gazeY - downY;
                     tapInterrupted |= dx * dx + dy * dy > tapSlop * tapSlop;
-                    if (gazeEnabled && !main.hasCallbacks(updateGazeFrame)) main.postDelayed(updateGazeFrame, 16);
+                    if (!main.hasCallbacks(updateGazeFrame)) main.postDelayed(updateGazeFrame, 16);
                     break;
                 case MotionEvent.ACTION_UP:
                     if (tapInterrupted || (gazePointer >= 0
                             && event.getEventTime() - event.getDownTime() >= TAP_MAX_DURATION_MS)) suppressNextTap();
+                    if (gazePointer >= 0) player.wallpaperPointer("up", event.getX(), event.getY());
+                    if (gazePet != null) {
+                        gazePet.endHomeTouchGaze(true);
+                        gazePet = null;
+                    }
                     endGaze(false);
                     break;
                 case MotionEvent.ACTION_POINTER_DOWN:
@@ -278,7 +304,8 @@ public final class PetWallpaperService extends WallpaperService {
         }
 
         private void updateGaze() {
-            if (gazeEnabled && gazePointer >= 0 && player != null) player.wallpaperGaze(gazeX, gazeY);
+            if (gazePointer >= 0 && player != null) player.wallpaperPointer("move", gazeX, gazeY, gazeEnabled);
+            if (gazePet != null) gazePet.updateHomeTouchGaze(petGazeX, petGazeY);
         }
 
         private void refreshWallpaper() {
@@ -287,17 +314,23 @@ public final class PetWallpaperService extends WallpaperService {
             if (enabled == gazeEnabled) return;
             gazeEnabled = enabled;
             if (!enabled) {
-                main.removeCallbacks(updateGazeFrame);
-                if (gazePointer >= 0 && player != null) player.resetWallpaperGaze();
+                if (gazePointer >= 0 && player != null) player.resetTouchGaze();
             }
         }
 
         private void endGaze(boolean suppressTap) {
             main.removeCallbacks(updateGazeFrame);
+            if (gazePet != null) {
+                gazePet.endHomeTouchGaze(false);
+                gazePet = null;
+            }
             if (gazePointer < 0) return;
             gazePointer = -1;
-            if (suppressTap) suppressNextTap();
-            if (gazeEnabled && player != null) player.resetWallpaperGaze();
+            if (suppressTap) {
+                suppressNextTap();
+                if (player != null) player.wallpaperPointer("cancel", 0, 0);
+            }
+            if (gazeEnabled && player != null) player.resetTouchGaze();
         }
 
         private void suppressNextTap() { suppressTapUntil = SystemClock.uptimeMillis() + 240; }

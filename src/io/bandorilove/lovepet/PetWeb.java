@@ -1,22 +1,31 @@
 package io.bandorilove.lovepet;
 
 import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.app.WallpaperManager;
 import android.graphics.Color;
 import android.graphics.Insets;
 import android.graphics.RectF;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
 import android.webkit.*;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.function.Consumer;
 
 final class PetWeb {
@@ -32,12 +41,36 @@ final class PetWeb {
     private volatile float desktopRotation;
     private final WallpaperMedia.Writer mediaWriter;
     private final WallpaperTilt tilt;
+    private final SensorManager sensors;
+    private final Sensor shakeSensor;
+    private boolean shakeRequested;
+    private boolean listeningShake;
+    private boolean shakeArmed = true;
+    private long lastShake;
+    private final SensorEventListener shakeListener = new SensorEventListener() {
+        @Override public void onSensorChanged(SensorEvent event) {
+            if (!listeningShake) return;
+            float[] value = event.values;
+            float energy = value[0] * value[0] + value[1] * value[1] + value[2] * value[2];
+            boolean linear = event.sensor.getType() == Sensor.TYPE_LINEAR_ACCELERATION;
+            if (energy < (linear ? 25 : 144)) shakeArmed = true;
+            if (!shakeArmed || energy < (linear ? 144 : 361) || event.timestamp - lastShake < 700_000_000L) return;
+            shakeArmed = false;
+            lastShake = event.timestamp;
+            evaluate("window.viewerShake?.()");
+        }
+        @Override public void onAccuracyChanged(Sensor sensor, int accuracy) {}
+    };
     private volatile boolean wallpaperMode;
     private volatile boolean wallpaperPreview;
     private volatile WallpaperSnapshot wallpaperSnapshot;
     private String lastModelState;
     private boolean wallpaperShown;
     private boolean pageReady;
+    private boolean desktopGazeInFlight;
+    private boolean desktopGazeReleasePending;
+    private String pendingDesktopGaze;
+    private float wallpaperOffset;
     private boolean tiltShowing;
     private boolean previewTilt;
     private boolean paused;
@@ -56,8 +89,11 @@ final class PetWeb {
             Runnable rendererGone) {
         this.context = context;
         this.desktop = desktop;
+        sensors = context.getSystemService(SensorManager.class);
+        Sensor linear = sensors.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION);
+        shakeSensor = linear == null ? sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) : linear;
         mediaWriter = new WallpaperMedia.Writer(context);
-        store = new ModelStore(context);
+        store = context instanceof MainActivity ? ((MainActivity) context).modelStore() : new ModelStore(context);
         view = new WebView(context);
         tilt = new WallpaperTilt(context, (x, y) -> evaluate("window.sceneLayers?.shiftBackground(" + x + "," + y + ")"));
         view.setBackgroundColor(desktop ? Color.TRANSPARENT : Color.rgb(250, 246, 249));
@@ -71,11 +107,13 @@ final class PetWeb {
         view.setWebViewClient(new WebViewClient() {
             @Override public void onPageFinished(WebView window, String url) {
                 pageReady = true;
+                flushDesktopGaze();
                 if (wallpaperMode) wallpaperVisible(wallpaperShown);
                 else if (context instanceof MainActivity) ((MainActivity) context).wallpaperPageReady();
                 status();
                 evaluate("window.setPlaybackActive?.(" + playbackActive + ")");
                 updateWallpaperTilt();
+                setWallpaperOffset(wallpaperOffset);
             }
             @Override public boolean shouldOverrideUrlLoading(WebView window, WebResourceRequest request) {
                 return true;
@@ -93,8 +131,9 @@ final class PetWeb {
         view.setWebChromeClient(new WebChromeClient() {
             @Override public boolean onShowFileChooser(WebView web, ValueCallback<Uri[]> callback,
                     FileChooserParams params) {
+                String types = String.join(",", params.getAcceptTypes());
                 return context instanceof MainActivity && ((MainActivity) context).chooseSceneFile(callback,
-                        Arrays.stream(params.getAcceptTypes()).anyMatch(type -> type.startsWith("video/")));
+                        types.contains("image/"), types.contains("video/"));
             }
             @Override public boolean onConsoleMessage(ConsoleMessage message) {
                 if (message.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
@@ -104,7 +143,67 @@ final class PetWeb {
             }
         });
         view.addJavascriptInterface(new Object() {
+            @JavascriptInterface public void setViewerShakeEnabled(boolean enabled) {
+                main.post(() -> {
+                    shakeRequested = enabled;
+                    updateViewerShake();
+                });
+            }
             @JavascriptInterface public void pickModel() { if (!desktop) main.post(pick); }
+            @JavascriptInterface public void openWorkshop() {
+                if (context instanceof MainActivity) main.post(((MainActivity) context)::openWorkshop);
+            }
+            @JavascriptInterface public boolean takeWorkshopModelResult(String model) {
+                return model != null && context instanceof MainActivity && store.takeWorkshopModelResult(model);
+            }
+            @JavascriptInterface public void cancelWorkshopDownload() {
+                if (context instanceof MainActivity) main.post(((MainActivity) context)::cancelWorkshopDownload);
+            }
+            @JavascriptInterface public void pickVoice(String model, String caption) {
+                if (context instanceof MainActivity) main.post(() -> ((MainActivity) context).pickVoice(model, caption));
+            }
+            @JavascriptInterface public boolean updateVoiceCaption(String model, String flag, String caption) {
+                if (!(context instanceof MainActivity) || model == null || flag == null || caption == null) return false;
+                try {
+                    if (!store.updateVoiceCaption(model, flag, caption)) return false;
+                    DesktopRuntime.signal("model");
+                    return true;
+                } catch (Exception error) {
+                    Log.w("BandoriLovePet", "Cannot save voice caption", error);
+                    return false;
+                }
+            }
+            @JavascriptInterface public boolean removeUploadedVoice(String model, String flag) {
+                if (!(context instanceof MainActivity) || model == null || flag == null) return false;
+                try {
+                    if (!store.removeVoice(model, flag)) return false;
+                    DesktopRuntime.signal("model");
+                    return true;
+                } catch (Exception error) {
+                    Log.w("BandoriLovePet", "Cannot remove uploaded voice", error);
+                    return false;
+                }
+            }
+            @JavascriptInterface public void exportConfiguration(String model, String records, String title, String format) {
+                if (context instanceof MainActivity && title != null) {
+                    main.post(() -> ((MainActivity) context).pickConfigurationExport(model, records, title, format));
+                }
+            }
+            @JavascriptInterface public boolean storeConfigurationWallpapers(String records) {
+                try {
+                    return context instanceof MainActivity && records != null && store.storeConfigurationWallpapers(records);
+                } catch (Exception error) {
+                    Log.w("BandoriLovePet", "Cannot save wallpaper configuration files", error);
+                    return false;
+                }
+            }
+            @JavascriptInterface public boolean acknowledgeImportedWallpapers(String models) {
+                try {
+                    if (!(context instanceof MainActivity) || models == null) return false;
+                    store.acknowledgeImportedWallpapers(models);
+                    return true;
+                } catch (org.json.JSONException error) { return false; }
+            }
             @JavascriptInterface public String runtimeDiagnostics() {
                 return context instanceof MainActivity ? RuntimeDiagnostics.report((MainActivity) context) : "";
             }
@@ -134,6 +233,10 @@ final class PetWeb {
             }
             @JavascriptInterface public void togglePet() { main.post(toggle); }
             @JavascriptInterface public void openPanel() { if (desktop) main.post(openPanel); }
+            @JavascriptInterface public boolean desktopPlacementLocked() { return desktop && PetService.placementLocked(); }
+            @JavascriptInterface public void setDesktopPlacementLocked(boolean locked) {
+                if (desktop) main.post(() -> PetService.setPlacementLocked(locked));
+            }
             @JavascriptInterface public void changeWallpaper(boolean exit) {
                 if (context instanceof MainActivity) main.post(() -> changeWallpaper.accept(exit));
             }
@@ -173,7 +276,7 @@ final class PetWeb {
             }
             @JavascriptInterface public boolean setWallpaperTiltEnabled(boolean enabled) {
                 if (!(context instanceof MainActivity) || !tilt.available()) return false;
-                if (!DesktopRuntime.write(context, WallpaperTilt.SETTING, Boolean.toString(enabled))) return false;
+                if (!DesktopState.write(context, WallpaperTilt.SETTING, Boolean.toString(enabled))) return false;
                 main.post(PetWeb.this::updateWallpaperTilt);
                 return true;
             }
@@ -182,7 +285,10 @@ final class PetWeb {
             }
             @JavascriptInterface public boolean setWallpaperGazeEnabled(boolean enabled) {
                 if (!(context instanceof MainActivity)) return false;
-                return DesktopRuntime.write(context, PetWallpaperService.GAZE_SETTING, Boolean.toString(enabled));
+                String setting = PetWallpaperService.GAZE_SETTING;
+                if (!DesktopState.write(context, setting, Boolean.toString(enabled))) return false;
+                DesktopRuntime.flag(setting, enabled);
+                return true;
             }
             @JavascriptInterface public void setWallpaperTiltPreview(boolean show, boolean enabled) {
                 if (context instanceof MainActivity) main.post(() -> {
@@ -197,7 +303,36 @@ final class PetWeb {
             }
             @JavascriptInterface public boolean setDesktopSetting(String key, String value) {
                 return context instanceof MainActivity && sharedKey(key) && !WallpaperSnapshot.SCENE_KEY.equals(key)
-                        && DesktopRuntime.write(context, key, value);
+                        && DesktopState.write(context, key, value);
+            }
+            @JavascriptInterface public String performanceSettings(String model, String role) {
+                if (model == null || role == null || !role.matches("[A-Za-z0-9_-]{1,80}")) return null;
+                if (!wallpaperMode) return store.performances(model, role);
+                WallpaperSnapshot snapshot = wallpaperSnapshot;
+                return snapshot != null && model.equals(snapshot.model()) ? snapshot.setting("performances:" + role) : null;
+            }
+            @JavascriptInterface public boolean savePerformanceSettings(String model, String value) {
+                return !wallpaperMode && context instanceof MainActivity && model != null && value != null
+                        && store.setPerformances(model, value);
+            }
+            @JavascriptInterface public boolean migratePerformanceSettings(String role, String value) {
+                return context instanceof MainActivity && role != null && value != null && store.migratePerformances(role, value);
+            }
+            @JavascriptInterface public String workshopVariables(String model) {
+                if (wallpaperMode) {
+                    WallpaperSnapshot snapshot = wallpaperSnapshot;
+                    String saved = snapshot != null && snapshot.model().equals(model)
+                            ? snapshot.setting(WallpaperSnapshot.WORKSHOP_VARIABLES) : null;
+                    return saved == null ? "{}" : saved;
+                }
+                File folder = resourceModel();
+                return folder != null && folder.getName().equals(model) ? WorkshopVariables.read(folder) : "{}";
+            }
+            @JavascriptInterface public void saveWorkshopVariables(String model, String scope, String changes) {
+                File folder = resourceModel();
+                if (!wallpaperMode && folder != null && folder.getName().equals(model)) {
+                    WorkshopVariables.update(folder, scope, changes);
+                }
             }
             @JavascriptInterface public boolean hasWallpaperMedia(String id) {
                 return context instanceof MainActivity && WallpaperMedia.find(context, id) != null;
@@ -234,6 +369,13 @@ final class PetWeb {
                 if (context instanceof MainActivity) main.post(() ->
                         ((MainActivity) context).updateSavedModel(request, id, costume, remove));
             }
+            @JavascriptInterface public void deleteModelConfiguration(int request, String id, String index) {
+                if (context instanceof MainActivity && index != null) main.post(() ->
+                        ((MainActivity) context).deleteModelConfiguration(request, id, index));
+            }
+            @JavascriptInterface public boolean configurationModelExists(String id) {
+                return context instanceof MainActivity && id != null && store.model(id) != null;
+            }
             @JavascriptInterface public void captureWallpaperPreview(int request) {
                 if (context instanceof MainActivity) main.post(() ->
                         ((MainActivity) context).captureWallpaperPreview(request));
@@ -250,14 +392,31 @@ final class PetWeb {
             @JavascriptInterface public boolean captionCardsEnabled() {
                 return preference("captionCardsEnabled", true);
             }
+            @JavascriptInterface public String workshopBirthday() { return setting("workshopBirthday"); }
+            @JavascriptInterface public boolean setWorkshopBirthday(String value) {
+                if (!(context instanceof MainActivity) || value == null) return false;
+                if (!value.isEmpty()) {
+                    if (!value.matches("[0-9]{2}-[0-9]{2}")) return false;
+                    try {
+                        java.time.LocalDate.of(2000, Integer.parseInt(value.substring(0, 2)), Integer.parseInt(value.substring(3)));
+                    } catch (java.time.DateTimeException error) { return false; }
+                }
+                return DesktopState.write(context, "workshopBirthday", value);
+            }
             @JavascriptInterface public String theme() { return setting("theme"); }
             @JavascriptInterface public String themePalette() { return AppTheme.definitions(context).toString(); }
             @JavascriptInterface public void setTheme(String theme) {
                 if (!(context instanceof MainActivity) || theme == null || !theme.matches("[a-z]{3,12}")) return;
-                if (DesktopRuntime.write(context, "theme", theme)) DesktopRuntime.signal("theme");
+                if (DesktopState.write(context, "theme", theme)) DesktopRuntime.signal("theme");
             }
             @JavascriptInterface public boolean touchMenuEnabled() { return preference("touchMenuEnabled", true); }
             @JavascriptInterface public boolean thirdPartyMenuEnabled() { return preference("thirdPartyMenuEnabled", false); }
+            @JavascriptInterface public boolean nativeMenuEnabled() { return preference("nativeMenuEnabled", true); }
+            @JavascriptInterface public void setNativeMenuEnabled(boolean enabled) {
+                if (!(context instanceof MainActivity)) return;
+                writePreference("nativeMenuEnabled", enabled);
+                DesktopRuntime.flag("native-menu", enabled);
+            }
             @JavascriptInterface public void setTouchMenuEnabled(boolean enabled, boolean thirdParty) {
                 if (!(context instanceof MainActivity)) return;
                 writePreference(thirdParty ? "thirdPartyMenuEnabled" : "touchMenuEnabled", enabled);
@@ -280,6 +439,29 @@ final class PetWeb {
             @JavascriptInterface public float desktopScale() { return desktopScale; }
             @JavascriptInterface public float desktopRotation() { return desktopRotation; }
             @JavascriptInterface public boolean homeOnly() { return PetService.homeOnly(context); }
+            @JavascriptInterface public boolean selectedAppsEnabled() { return PetService.selectedAppsEnabled(context); }
+            @JavascriptInterface public String selectedApps() { return PetService.selectedApps(context); }
+            @JavascriptInterface public String launchableApps() {
+                JSONArray apps = new JSONArray();
+                if (context instanceof MainActivity) for (Map.Entry<String, String> app : appLabels().entrySet()) {
+                    try { apps.put(new JSONObject().put("id", app.getKey()).put("label", app.getValue())); }
+                    catch (org.json.JSONException ignored) { }
+                }
+                return apps.toString();
+            }
+            @JavascriptInterface public boolean setSelectedApps(String raw) {
+                if (!(context instanceof MainActivity) || raw == null || raw.length() > 80_000) return false;
+                try {
+                    JSONArray requested = new JSONArray(raw);
+                    Map<String, String> available = appLabels();
+                    JSONArray apps = new JSONArray();
+                    for (int i = 0; i < requested.length(); i++) {
+                        String id = requested.getString(i);
+                        if (available.remove(id) != null) apps.put(id);
+                    }
+                    return PetService.setSelectedApps(context, apps);
+                } catch (org.json.JSONException ignored) { return false; }
+            }
             @JavascriptInterface public void immersivePreview(boolean on) {
                 if (!desktop) main.post(() -> immersive.accept(on));
             }
@@ -302,7 +484,7 @@ final class PetWeb {
                 if (snapshot != null) return snapshot.costume();
                 String key = "costume:" + identity;
                 if (identity.matches("[A-Za-z0-9_-]{1,80}")) {
-                    String shared = DesktopRuntime.read(context, key);
+                    String shared = DesktopState.read(context, key);
                     if (shared != null) return Integer.parseInt(shared);
                 }
                 return context.getSharedPreferences("player", Context.MODE_PRIVATE).getInt(key, -1);
@@ -314,13 +496,25 @@ final class PetWeb {
         }, "AndroidPet");
     }
 
+    private Map<String, String> appLabels() {
+        Map<String, String> apps = new TreeMap<>();
+        PackageManager manager = context.getPackageManager();
+        Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+        for (ResolveInfo info : manager.queryIntentActivities(launcher, 0)) {
+            String id = info.activityInfo.packageName;
+            if (!id.equals(context.getPackageName())) apps.putIfAbsent(id, info.loadLabel(manager).toString());
+        }
+        return apps;
+    }
+
     private static boolean sharedKey(String key) {
-        return key != null && (WallpaperSnapshot.SCENE_KEY.equals(key) || key.matches("(?:favorites|performances):[A-Za-z0-9_-]{1,80}"));
+        return key != null && (WallpaperSnapshot.SCENE_KEY.equals(key) || WallpaperSnapshot.FOLLOW_PAGE.equals(key)
+                || WallpaperSnapshot.TOUCH_RIPPLE.equals(key) || key.matches("favorites:[A-Za-z0-9_-]{1,80}"));
     }
 
     private String setting(String key) {
         WallpaperSnapshot snapshot = wallpaperSnapshot;
-        return wallpaperMode ? (snapshot == null ? null : snapshot.setting(key)) : DesktopRuntime.read(context, key);
+        return wallpaperMode ? (snapshot == null ? null : snapshot.setting(key)) : DesktopState.read(context, key);
     }
 
     private boolean preference(String key, boolean fallback) {
@@ -331,7 +525,7 @@ final class PetWeb {
     }
 
     private void writePreference(String key, boolean value) {
-        DesktopRuntime.write(context, key, Boolean.toString(value));
+        DesktopState.write(context, key, Boolean.toString(value));
         context.getSharedPreferences("player", Context.MODE_PRIVATE).edit().putBoolean(key, value).apply();
     }
 
@@ -344,13 +538,7 @@ final class PetWeb {
     }
     void load() { view.loadUrl(HOME + (desktop ? "?pet=1" : "")); }
     void loadWallpaper(boolean preview) {
-        WallpaperSnapshot pending = WallpaperSnapshot.pending(context);
-        boolean confirmed = pending != null && !preview && WallpaperRecovery.isApplied(context, WallpaperManager.FLAG_SYSTEM)
-                && WallpaperManager.getInstance(context).getWallpaperId(WallpaperManager.FLAG_SYSTEM) != pending.previousWallpaperId();
-        WallpaperSnapshot snapshot = preview || confirmed ? pending : null;
-        if (snapshot == null) snapshot = WallpaperSnapshot.applied(context);
-        if (snapshot == null && !preview) snapshot = WallpaperSnapshot.pending(context);
-        wallpaperSnapshot = snapshot == null ? WallpaperSnapshot.legacy(context, store) : snapshot;
+        wallpaperSnapshot = WallpaperSnapshot.forEngine(context, store, preview);
         wallpaperPreview = preview;
         wallpaperMode = true;
         view.loadUrl(HOME + "?wallpaper=1");
@@ -376,7 +564,19 @@ final class PetWeb {
     void setPlaybackActive(boolean active) {
         if (playbackActive == active) return;
         playbackActive = active;
+        updateViewerShake();
         if (pageReady) evaluate("window.setPlaybackActive?.(" + active + ")");
+    }
+    private void updateViewerShake() {
+        boolean listen = shakeRequested && playbackActive && shakeSensor != null
+                && (desktop || wallpaperMode || !DesktopRuntime.petVisible());
+        if (listen && !listeningShake) {
+            shakeArmed = true;
+            listeningShake = sensors.registerListener(shakeListener, shakeSensor, SensorManager.SENSOR_DELAY_GAME);
+        } else if (!listen && listeningShake) {
+            sensors.unregisterListener(shakeListener);
+            listeningShake = false;
+        }
     }
     void setWallpaperTiltVisible(boolean showing) {
         tiltShowing = showing;
@@ -388,6 +588,10 @@ final class PetWeb {
         if (pageReady) evaluate("window.sceneLayers?.setTiltActive(" + enabled + ")");
     }
     boolean wallpaperGazeEnabled() { return !"false".equals(setting(PetWallpaperService.GAZE_SETTING)); }
+    void setWallpaperOffset(float offset) {
+        wallpaperOffset = offset;
+        if (pageReady && wallpaperMode) evaluate("window.sceneLayers?.shiftDesktopPage(" + offset + ")");
+    }
     void wallpaperVisible(boolean visible) {
         wallpaperShown = visible;
         if (visible) view.onResume();
@@ -398,14 +602,57 @@ final class PetWeb {
         if (view.getWidth() <= 0 || view.getHeight() <= 0) return;
         evaluate("window.wallpaperTap?.(" + ((float) x / view.getWidth()) + "," + ((float) y / view.getHeight()) + ")");
     }
-    void wallpaperGaze(float x, float y) {
-        if (view.getWidth() <= 0 || view.getHeight() <= 0) return;
-        evaluate("window.wallpaperGaze?.(" + (x / view.getWidth()) + "," + (y / view.getHeight()) + ")");
+    void wallpaperPointer(String phase, float x, float y) {
+        wallpaperPointer(phase, x, y, false);
     }
-    void resetWallpaperGaze() { evaluate("window.wallpaperGaze?.()"); }
+    void wallpaperPointer(String phase, float x, float y, boolean followGaze) {
+        if (view.getWidth() <= 0 || view.getHeight() <= 0) return;
+        String point = (x / view.getWidth()) + "," + (y / view.getHeight());
+        evaluate("window.wallpaperPointer?.(" + JSONObject.quote(phase) + "," + point + ")"
+                + (followGaze ? ";window.wallpaperGaze?.(" + point + ")" : ""));
+    }
+    void touchGaze(float x, float y) {
+        if (view.getWidth() <= 0 || view.getHeight() <= 0) return;
+        dispatchTouchGaze("window.wallpaperGaze?.(" + (x / view.getWidth()) + "," + (y / view.getHeight()) + ")");
+    }
+    void resetTouchGaze() { dispatchTouchGaze("window.wallpaperGaze?.()"); }
+    void releaseDesktopGaze() {
+        desktopGazeReleasePending = true;
+        flushDesktopGaze();
+    }
+    private void dispatchTouchGaze(String update) {
+        if (!desktop) {
+            evaluate(update);
+            return;
+        }
+        pendingDesktopGaze = update;
+        desktopGazeReleasePending = false;
+        flushDesktopGaze();
+    }
+    private void flushDesktopGaze() {
+        if (!pageReady || desktopGazeInFlight || (pendingDesktopGaze == null && !desktopGazeReleasePending)) return;
+        String script = pendingDesktopGaze == null ? "" : pendingDesktopGaze;
+        if (desktopGazeReleasePending) script += ";window.releaseDesktopGaze?.()";
+        pendingDesktopGaze = null;
+        desktopGazeReleasePending = false;
+        desktopGazeInFlight = true;
+        view.evaluateJavascript(script, result -> {
+            desktopGazeInFlight = false;
+            flushDesktopGaze();
+        });
+    }
     void refresh() { evaluate("window.refreshModel?.()"); }
+    void workshopTransfer(String title, String status, boolean canCancel, boolean openLibrary) {
+        String job = title == null ? "null" : "[" + JSONObject.quote(title) + ","
+                + JSONObject.quote(status) + "," + canCancel + "]";
+        evaluate("window.setWorkshopTransfer?.(" + job + "," + openLibrary + ")");
+    }
     void openWallpaperEditor() { evaluate("window.sceneLayers?.open()"); }
     void wallpaperPresetApplied() { evaluate("window.wallpaperPresetApplied?.()"); }
+
+    void configurationImported() { evaluate("window.restoreImportedConfiguration?.()"); }
+
+    void voiceImported() { evaluate("window.voiceImported?.()"); }
     void reloadWallpaperPanel(long request) {
         evaluate("window.reloadWallpaperPanel?.(" + request + ")");
     }
@@ -415,12 +662,17 @@ final class PetWeb {
         if (snapshot == null || snapshot.sameAs(wallpaperSnapshot)) return;
         wallpaperSnapshot = snapshot;
         updateWallpaperTilt();
+        setWallpaperOffset(wallpaperOffset);
         if (pageReady) evaluate("window.reloadAppliedWallpaper?.()");
     }
     void updateCaptionCards(boolean enabled) { evaluate("window.setCaptionCardsEnabled?.(" + enabled + ")"); }
     void updateTheme() { evaluate("window.refreshAppTheme?.()"); }
     void updateTouchMenu(boolean enabled, boolean thirdParty) {
         evaluate("window.setTouchMenuEnabled?.(" + enabled + "," + thirdParty + ")");
+    }
+
+    void updateNativeMenu(boolean enabled) {
+        evaluate("window.setNativeMenuEnabled?.(" + enabled + ")");
     }
     void closeSettings() {
         evaluate("(document.querySelector('#app-prompt[open]') || document.querySelector('#performance-options[open]')"
@@ -464,7 +716,10 @@ final class PetWeb {
         evaluate("window.setDesktopCrop?.(" + bounds.left + "," + bounds.top + "," + bounds.right + "," + bounds.bottom + ")");
     }
     void status() {
-        evaluate("window.petStatus?.(" + DesktopRuntime.petShowing() + "," + DesktopRuntime.petVisible() + ","
+        boolean petVisible = DesktopRuntime.petVisible();
+        if (desktop) setPlaybackActive(petVisible);
+        else if (!wallpaperMode) updateViewerShake();
+        evaluate("window.petStatus?.(" + DesktopRuntime.petShowing() + "," + petVisible + ","
                 + PetService.homeOnly(context) + ")");
     }
     void progress(boolean busy) { evaluate("window.importProgress?.(" + busy + ")"); }
@@ -475,6 +730,9 @@ final class PetWeb {
     }
     void desktopGesture(boolean moving, boolean pinching) {
         evaluate("window.setDesktopGesture?.(" + moving + "," + pinching + ")");
+    }
+    void updatePlacementLock(boolean locked) {
+        evaluate("window.setDesktopPlacementLocked?.(" + locked + ")");
     }
     void desktopRotation(float rotation) {
         if (rotation == desktopRotation) return;
@@ -495,7 +753,12 @@ final class PetWeb {
         });
     }
     void destroy() {
+        pageReady = false;
+        pendingDesktopGaze = null;
+        desktopGazeReleasePending = false;
         main.removeCallbacksAndMessages(null);
+        shakeRequested = false;
+        updateViewerShake();
         tilt.setEnabled(false);
         wallpaperMode = false;
         wallpaperFrameReady = () -> {};
@@ -512,7 +775,7 @@ final class PetWeb {
             if (command.optString("type").equals("costume")) {
                 String identity = command.getString("role");
                 if (!identity.matches("[A-Za-z0-9_-]{1,80}")) return;
-                DesktopRuntime.write(context, "costume:" + identity, Integer.toString(command.getInt("id")));
+                DesktopState.write(context, "costume:" + identity, Integer.toString(command.getInt("id")));
             }
             boolean petSound = DesktopRuntime.petVisible();
             if (DesktopRuntime.isDesktop()) {
@@ -537,17 +800,30 @@ final class PetWeb {
                 File active = resourceModel();
                 return response("application/json", active == null
                         ? new ByteArrayInputStream("null".getBytes(StandardCharsets.UTF_8))
-                        : new FileInputStream(new File(active, "session.json")));
+                        : store.sessionForWeb(active));
             }
             if (name.startsWith("wallpaper-model/") && context instanceof MainActivity) {
                 File model = wallpaperPresetModel(name.substring("wallpaper-model/".length()));
-                return model == null ? missing() : response("application/json", new FileInputStream(new File(model, "session.json")));
+                return model == null ? missing() : response("application/json", store.sessionForWeb(model));
             }
             if (name.startsWith("model-record/") && context instanceof MainActivity) {
                 File model = store.recordedModel(name.substring("model-record/".length()));
-                return model == null ? missing() : response("application/json", new FileInputStream(new File(model, "session.json")));
+                return model == null ? missing() : response("application/json", store.sessionForWeb(model));
             }
-            if (wallpaperMode && name.startsWith("wallpaper-media/")) {
+            if (name.startsWith("model-cover/") && context instanceof MainActivity) {
+                File cover = store.recordedCover(name.substring("model-cover/".length()));
+                return cover == null ? missing() : response("image/webp", new FileInputStream(cover));
+            }
+            if (name.equals("imported-configuration-wallpapers") && context instanceof MainActivity) {
+                try {
+                    byte[] items = store.importedWallpapers().toString().getBytes(StandardCharsets.UTF_8);
+                    return response("application/json", new ByteArrayInputStream(items));
+                } catch (Exception error) {
+                    Log.w("BandoriLovePet", "Cannot read imported wallpaper configuration", error);
+                    return missing();
+                }
+            }
+            if ((wallpaperMode || context instanceof MainActivity) && name.startsWith("wallpaper-media/")) {
                 File media = WallpaperMedia.find(context, name.substring("wallpaper-media/".length()));
                 return media == null ? missing() : response(WallpaperMedia.mime(media), new FileInputStream(media));
             }
@@ -556,8 +832,9 @@ final class PetWeb {
                 return response("application/json", new ByteArrayInputStream(items));
             }
             if (name.startsWith("runtime/")) {
-                File script = store.runtime(name.substring("runtime/".length()));
-                return script == null ? missing() : response("text/javascript", new FileInputStream(script));
+                String script = name.substring("runtime/".length());
+                return ModelStore.RUNTIME.contains(script)
+                        ? response("text/javascript", context.getAssets().open(script)) : missing();
             }
             if (name.startsWith("media/")) {
                 int separator = name.indexOf('/', "media/".length());
@@ -570,13 +847,18 @@ final class PetWeb {
                 }
                 if (model == null || !model.getName().equals(id)) return missing();
                 String asset = ModelStore.safe(name.substring(separator + 1));
-                if (!(asset.startsWith("plain/") || asset.startsWith("assets/") || ModelStore.modelJson(asset))) return missing();
+                if (!(asset.startsWith("plain/") || asset.startsWith("assets/") || asset.startsWith(WorkshopPackage.CONTROL + "assets/")
+                        || (asset.startsWith(PortableConfig.VOICES) && PortableConfig.AUDIO.contains(ModelStore.extension(asset)))
+                        || ModelStore.modelJson(asset))) return missing();
                 File file = new File(model, asset);
                 return file.isFile() ? response(mime(asset), new FileInputStream(file)) : missing();
             }
             if (name.equals("index.html") || name.equals("app.js") || name.equals("scene.js") || name.equals("library.js")
-                    || name.equals("performance.js") || name.equals("style.css")
-                    || name.equals("theme.js") || name.equals("viewer-interaction.js")
+                    || name.equals("performance.js") || name.equals("style.css") || name.equals("panorama.js")
+                    || name.equals("theme.js") || name.equals("viewer-interaction.js") || name.equals("role-touch.js")
+                    || name.equals("viewer-menu.js") || name.equals("viewer-parameters.js")
+                    || name.equals("viewer-runtime.js") || name.equals("playback-scheduler.js")
+                    || name.equals("spine-workshop.js") || name.equals("pixi-spine.js")
                     || name.equals("tsparticles.engine.min.js") || name.equals("tsparticles.slim.bundle.min.js") || name.equals("petal.svg")
                     || name.equals("butterfly.svg") || name.equals("note.svg") || name.equals("bokeh.svg")
                     || name.equals("favicon.svg") || name.equals("pixi.min.js") || name.equals("index.min.js")

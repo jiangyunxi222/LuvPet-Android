@@ -59,6 +59,12 @@ public abstract class DesktopTile extends TileService {
         } else startActivityAndCollapse(intent);
     }
 
+    private static void releaseWallpaperResources(Context context, WallpaperSnapshot previous) {
+        if (previous == null) return;
+        new Thread(() -> WallpaperOperations.releaseResources(context, new ModelStore(context), previous),
+                "WallpaperResourceCleanup").start();
+    }
+
     private static Intent panelIntent(Context context) {
         return new Intent(context, MainActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
@@ -178,22 +184,34 @@ public abstract class DesktopTile extends TileService {
             quietChanging = true;
             new Thread(() -> {
                 try {
-                    if (manager.getWallpaperId(WallpaperManager.FLAG_SYSTEM) == expected && isEnabled()) {
-                        recovery.restorePhoto();
-                        recovery.cancelExit();
-                        recovery.acknowledgeExit();
-                        RuntimeDiagnostics.event(this, RuntimeDiagnostics.Area.QUICK_SETTINGS, "控制中心已恢复上次选图");
-                    }
+                    WallpaperOperations.restorePhotoIfCurrent(this, recovery, expected, null);
+                    main.post(() -> verifyRestoredPhoto(main, recovery, 8));
                 } catch (IOException | RuntimeException error) {
                     Log.w("BandoriLovePet", "Quick Settings could not restore the previous photo", error);
                     RuntimeDiagnostics.event(this, RuntimeDiagnostics.Area.QUICK_SETTINGS, "控制中心恢复上次选图失败");
-                } finally {
-                    main.post(() -> {
-                        finishQuietChange();
-                        if (listening) updateState(isEnabled());
-                    });
+                    main.post(this::finishPhotoRestore);
                 }
             }, "WallpaperPhotoRestore").start();
+        }
+
+        private void verifyRestoredPhoto(Handler main, WallpaperRecovery recovery, int retries) {
+            if (isEnabled()) {
+                if (retries > 0) {
+                    main.postDelayed(() -> verifyRestoredPhoto(main, recovery, retries - 1), 400);
+                    return;
+                }
+                RuntimeDiagnostics.event(this, RuntimeDiagnostics.Area.QUICK_SETTINGS, "控制中心恢复上次选图失败");
+            } else {
+                WallpaperSnapshot previous = WallpaperOperations.finishExit(this, recovery, true);
+                releaseWallpaperResources(getApplicationContext(), previous);
+                RuntimeDiagnostics.event(this, RuntimeDiagnostics.Area.QUICK_SETTINGS, "控制中心已恢复上次选图");
+            }
+            finishPhotoRestore();
+        }
+
+        private void finishPhotoRestore() {
+            finishQuietChange();
+            if (listening) updateState(isEnabled());
         }
     }
 
@@ -226,11 +244,10 @@ public abstract class DesktopTile extends TileService {
             }
             try {
                 int id = manager.getWallpaperId(WallpaperManager.FLAG_SYSTEM);
-                new WallpaperRecovery(this).rememberPrevious(id, WallpaperRecovery.activeComponent(this, WallpaperManager.FLAG_SYSTEM));
+                WallpaperOperations.rememberBeforeApply(this, new WallpaperRecovery(this), manager);
                 if (!snapshot.stage(this, id)) { finish(); return; }
                 request = snapshot.request();
-                Intent preview = new Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER)
-                        .putExtra(WallpaperManager.EXTRA_LIVE_WALLPAPER_COMPONENT, new ComponentName(this, PetWallpaperService.class));
+                Intent preview = WallpaperOperations.preview(new ComponentName(this, PetWallpaperService.class));
                 if (!manager.isSetWallpaperAllowed() || !openPicker(preview)) {
                     openWallpaperList();
                 } else {
@@ -251,7 +268,7 @@ public abstract class DesktopTile extends TileService {
 
         private void openWallpaperList() {
             usingList = true;
-            if (!openPicker(new Intent(WallpaperManager.ACTION_LIVE_WALLPAPER_CHOOSER))) complete(false);
+            if (!openPicker(WallpaperOperations.chooser())) complete(false);
         }
 
         @Override protected void onPause() {
@@ -279,22 +296,18 @@ public abstract class DesktopTile extends TileService {
 
         private void verify(int retries) {
             if (isFinishing() || isDestroyed()) return;
-            if (WallpaperRecovery.isApplied(this, WallpaperManager.FLAG_SYSTEM)) complete(true);
+            boolean active = WallpaperRecovery.isApplied(this, WallpaperManager.FLAG_SYSTEM);
+            if (WallpaperOperations.applicationConfirmed(this, active, -1, false)) complete(true);
             else if (retries > 0) main.postDelayed(() -> verify(retries - 1), 350);
             else complete(false);
         }
 
         private void complete(boolean applied) {
-            WallpaperSnapshot snapshot = WallpaperSnapshot.pending(this);
-            if (snapshot != null && snapshot.request().equals(request)) {
-                if (!applied || snapshot.apply(this)) {
-                    WallpaperSnapshot.clearPending(this);
-                    if (applied) {
-                        new WallpaperRecovery(this).acknowledgeExit();
-                        DesktopRuntime.signal(WallpaperSnapshot.APPLIED_KEY);
-                        RuntimeDiagnostics.event(this, RuntimeDiagnostics.Area.QUICK_SETTINGS, "控制中心已应用保存的壁纸");
-                    }
-                }
+            boolean finished = WallpaperOperations.finishPrepared(this, request, applied,
+                    previous -> releaseWallpaperResources(getApplicationContext(), previous));
+            if (finished && applied) {
+                new WallpaperRecovery(this).acknowledgeExit();
+                RuntimeDiagnostics.event(this, RuntimeDiagnostics.Area.QUICK_SETTINGS, "控制中心已应用保存的壁纸");
             }
             finish();
         }

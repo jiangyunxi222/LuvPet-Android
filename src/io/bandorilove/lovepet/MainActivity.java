@@ -1,7 +1,7 @@
 package io.bandorilove.lovepet;
 
 import android.app.Activity;
-import android.app.AlertDialog;
+import android.app.DownloadManager;
 import android.app.WallpaperManager;
 import android.content.ActivityNotFoundException;
 import android.content.ComponentName;
@@ -59,6 +59,10 @@ public final class MainActivity extends Activity {
     private static final int WALLPAPER_RESTORE_SETTINGS = 11;
     private static final int WALLPAPER_RESTORE_PHOTO = 12;
     private static final int WALLPAPER_PERMISSION_HELP = 13;
+    private static final int CONFIG_EXPORT = 14;
+    private static final int VOICE_IMPORT = 15;
+    private static final int CONFIG_EXPORT_UNIVERSAL = 17;
+    private static final int WORKSHOP = 18;
     private static final long WALLPAPER_PICKER_LAUNCH_TIMEOUT_MS = 1500;
     private static final long WALLPAPER_COVER_ENTER_MS = 240;
     private static final long WALLPAPER_COVER_HOLD_MS = 500;
@@ -67,6 +71,8 @@ public final class MainActivity extends Activity {
     private static final String SYSTEM_PHOTO_PICKER = "androidx.activity.result.contract.action.PICK_IMAGES";
     private enum WallpaperTransition { IDLE, ENTERING, COVERED, RELOADING, HOLDING, REVEALING, SETTLING }
     private ValueCallback<Uri[]> scenePicker;
+    private String pendingConfigurationModel;
+    private String pendingConfigurationWallpapers;
     private static WeakReference<MainActivity> active = new WeakReference<>(null);
     private static DesktopTile.PanelAction tileAction;
     private final ExecutorService imports = Executors.newSingleThreadExecutor();
@@ -83,13 +89,18 @@ public final class MainActivity extends Activity {
     private boolean startupPanelCover;
     private final Runnable startupTimeout = () -> showPlayerError("应用加载超时，请重试。");
     private final Runnable advanceWallpaperTransition = this::presentWallpaperResult;
+    private final Runnable workshopDownloadCheck = this::checkWorkshopDownload;
     private boolean importing;
     private boolean resumed;
     private boolean immersivePreview;
     private Uri pendingDocument;
+    private Runnable pendingModelImport;
     private boolean settingsVisible;
     private boolean awaitingUsageAccess;
     private boolean externalPicker;
+    private boolean workshopOpen;
+    private boolean workshopImportPending;
+    private String displayedWorkshopDownload;
     private int wallpaperPicker;
     private int wallpaperPickerAttempt;
     private boolean wallpaperPickerPaused;
@@ -101,6 +112,7 @@ public final class MainActivity extends Activity {
     private volatile Boolean wallpaperDirectAllowed;
     private boolean wallpaperDirectNeedsCheck = true;
     private int wallpaperApplyInitialId = -1;
+    private String wallpaperApplyRequest;
     private WallpaperTransition wallpaperTransition = WallpaperTransition.IDLE;
     private long wallpaperReloadRequest;
     private long wallpaperTransitionUntil;
@@ -117,6 +129,8 @@ public final class MainActivity extends Activity {
         super.onCreate(saved);
         DesktopRuntime.initialize(this);
         if (saved != null) {
+            pendingConfigurationModel = saved.getString("configurationModel");
+            pendingConfigurationWallpapers = saved.getString("configurationWallpapers");
             pendingDocument = saved.getParcelable("pendingDocument");
             wallpaperPicker = saved.getInt("wallpaperPicker");
             wallpaperPickerPaused = wallpaperChanging = externalPicker = wallpaperPicker != 0;
@@ -126,6 +140,10 @@ public final class MainActivity extends Activity {
             if (saved.containsKey("wallpaperObserved")) wallpaperObserved = saved.getBoolean("wallpaperObserved");
             wallpaperApplyAwaitingResult = saved.getBoolean("wallpaperApplyAwaitingResult");
             wallpaperApplyInitialId = saved.getInt("wallpaperApplyInitialId", -1);
+            wallpaperApplyRequest = saved.getString("wallpaperApplyRequest");
+            workshopOpen = saved.getBoolean("workshopOpen");
+            workshopImportPending = saved.getBoolean("workshopImportPending");
+            if (workshopOpen) externalPicker = true;
             if (saved.getBoolean("choosingWallpaperPhoto")) {
                 choosingWallpaperPhoto = externalPicker = true;
                 restoreWallpaperId = saved.getInt("restoreWallpaperId");
@@ -135,6 +153,8 @@ public final class MainActivity extends Activity {
         store = new ModelStore(this);
         wallpaperRecovery = new WallpaperRecovery(this);
         restoreWallpaperSnapshot();
+        store.migrateDesktopPerformances();
+        imports.submit(store::releaseUnreferencedPerformanceModels);
         if (getPreferences(MODE_PRIVATE).contains("wallpaperDirectAllowed")) {
             wallpaperDirectAllowed = getPreferences(MODE_PRIVATE).getBoolean("wallpaperDirectAllowed", false);
         }
@@ -217,7 +237,14 @@ public final class MainActivity extends Activity {
         }
         presentWallpaperResult();
         fadeStartupCover();
+        if (player != null && pendingModelImport != null) {
+            Runnable task = pendingModelImport;
+            pendingModelImport = null;
+            task.run();
+        }
         runTileAction();
+        importAfterWorkshop();
+        checkWorkshopDownload();
     }
 
     private void fadeStartupCover() {
@@ -249,24 +276,33 @@ public final class MainActivity extends Activity {
         setImmersivePreview(false);
         releasePlayer();
         LinearLayout status = new LinearLayout(this);
+        AppTheme theme = new AppTheme(this);
         status.setOrientation(LinearLayout.VERTICAL);
         status.setGravity(Gravity.CENTER);
-        int padding = Math.round(28 * getResources().getDisplayMetrics().density);
+        status.setBackgroundColor(theme.wash);
+        int padding = theme.dp(28);
         status.setPadding(padding, padding, padding, padding);
         TextView detail = new TextView(this);
         detail.setText(message);
+        detail.setTextColor(theme.ink);
         detail.setTextSize(16);
         detail.setGravity(Gravity.CENTER);
         status.addView(detail);
         Button retry = new Button(this);
         retry.setText("重试");
+        theme.button(retry, true);
         retry.setOnClickListener(view -> attachPlayer());
-        status.addView(retry);
+        LinearLayout.LayoutParams retrySpace = new LinearLayout.LayoutParams(-1, -2);
+        retrySpace.topMargin = theme.dp(18);
+        status.addView(retry, retrySpace);
         Button diagnostics = new Button(this);
         diagnostics.setText("运行诊断");
-        diagnostics.setOnClickListener(view -> new AlertDialog.Builder(this).setTitle("运行诊断")
-                .setMessage(RuntimeDiagnostics.report(this)).setPositiveButton("知道了", null).show());
-        status.addView(diagnostics);
+        theme.button(diagnostics, false);
+        diagnostics.setOnClickListener(view -> theme.showPrompt(this, "运行诊断", RuntimeDiagnostics.report(this),
+                new CharSequence[]{"知道了"}, 0, choice -> {}));
+        LinearLayout.LayoutParams diagnosticsSpace = new LinearLayout.LayoutParams(-1, -2);
+        diagnosticsSpace.topMargin = theme.dp(8);
+        status.addView(diagnostics, diagnosticsSpace);
         frame.addView(status, new FrameLayout.LayoutParams(-1, -1));
     }
 
@@ -329,6 +365,8 @@ public final class MainActivity extends Activity {
         updatePermissionStatus();
         fadeStartupCover();
         runTileAction();
+        importAfterWorkshop();
+        checkWorkshopDownload();
         if (wallpaperPicker != 0 && wallpaperPickerPaused) {
             int request = wallpaperPicker;
             int attempt = wallpaperPickerAttempt;
@@ -343,6 +381,7 @@ public final class MainActivity extends Activity {
         if (wallpaperPicker != 0) wallpaperPickerPaused = true;
         else if (!wallpaperChanging && !externalPicker) wallpaperDirectNeedsCheck = true;
         resumed = false;
+        frame.removeCallbacks(workshopDownloadCheck);
         if (player != null) player.setPaused(true);
         updateDesktopVisibility();
         super.onPause();
@@ -379,8 +418,89 @@ public final class MainActivity extends Activity {
         super.onDestroy();
     }
 
+    void openWorkshop() {
+        if (importing || externalPicker || wallpaperChanging || player == null || isFinishing()) return;
+        workshopOpen = externalPicker = true;
+        setSettingsVisible(settingsVisible);
+        if (launchPicker(new Intent(this, WorkshopActivity.class), WORKSHOP)) return;
+        workshopOpen = externalPicker = false;
+        setSettingsVisible(settingsVisible);
+        player.notice(getString(R.string.workshop_unavailable));
+    }
+
+    private void importAfterWorkshop() {
+        if (!workshopImportPending || !resumed || !panelFrameResolved || externalPicker) return;
+        workshopImportPending = false;
+        choose();
+    }
+
+    private void checkWorkshopDownload() {
+        frame.removeCallbacks(workshopDownloadCheck);
+        if (!resumed || player == null || !panelFrameResolved || externalPicker || isFinishing()) return;
+        WorkshopDownload.Job job = WorkshopDownload.pending(this);
+        if (job == null) {
+            if (displayedWorkshopDownload != null) clearWorkshopTransfer();
+            return;
+        }
+        boolean openLibrary = !job.token.equals(displayedWorkshopDownload);
+        displayedWorkshopDownload = job.token;
+        WorkshopDownload.Status status = WorkshopDownload.status(this, job);
+        if (status.state == DownloadManager.STATUS_FAILED) {
+            WorkshopDownload.discard(this, job);
+            displayedWorkshopDownload = null;
+            player.workshopTransfer(job.title, getString(R.string.workshop_transfer_failed), false, openLibrary);
+            return;
+        }
+        if (status.state == DownloadManager.STATUS_SUCCESSFUL) {
+            player.workshopTransfer(job.title, getString(R.string.workshop_transfer_importing), false, openLibrary);
+            if (!importing && !wallpaperChanging && wallpaperTransition == WallpaperTransition.IDLE) {
+                importWorkshopDownload(job);
+                return;
+            }
+        } else {
+            String label = status.state != DownloadManager.STATUS_RUNNING ? getString(R.string.workshop_transfer_waiting)
+                    : status.percent < 0 ? getString(R.string.workshop_transfer_running)
+                    : getString(R.string.workshop_transfer_percent, status.percent);
+            player.workshopTransfer(job.title, label, true, openLibrary);
+        }
+        frame.postDelayed(workshopDownloadCheck, 1000);
+    }
+
+    void cancelWorkshopDownload() {
+        WorkshopDownload.Job job = WorkshopDownload.pending(this);
+        if (job == null || importing) return;
+        WorkshopDownload.discard(this, job);
+        clearWorkshopTransfer();
+        checkWorkshopDownload();
+    }
+
+    private void clearWorkshopTransfer() {
+        displayedWorkshopDownload = null;
+        if (player != null) player.workshopTransfer(null, null, false, false);
+    }
+
+    private void importWorkshopDownload(WorkshopDownload.Job job) {
+        importing = true;
+        player.progress(true);
+        imports.submit(() -> {
+            Exception failure = null;
+            try {
+                store.importWorkshopDownload(job);
+            } catch (Exception error) {
+                failure = error;
+            } finally {
+                WorkshopDownload.discard(this, job);
+            }
+            Exception result = failure;
+            runOnUiThread(() -> {
+                clearWorkshopTransfer();
+                finishImport(result);
+            });
+        });
+    }
+
     private void choose() {
-        if (importing || player == null) return;
+        if (importing || externalPicker || player == null) return;
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.setType("*/*").addCategory(Intent.CATEGORY_OPENABLE);
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
@@ -402,12 +522,35 @@ public final class MainActivity extends Activity {
         if (wallpaperObserved != null) state.putBoolean("wallpaperObserved", wallpaperObserved);
         state.putBoolean("wallpaperApplyAwaitingResult", wallpaperApplyAwaitingResult);
         state.putInt("wallpaperApplyInitialId", wallpaperApplyInitialId);
+        state.putString("wallpaperApplyRequest", wallpaperApplyRequest);
+        state.putBoolean("workshopOpen", workshopOpen);
+        state.putBoolean("workshopImportPending", workshopImportPending);
         state.putBoolean("choosingWallpaperPhoto", choosingWallpaperPhoto);
         state.putInt("restoreWallpaperId", restoreWallpaperId);
+        state.putString("configurationModel", pendingConfigurationModel);
+        state.putString("configurationWallpapers", pendingConfigurationWallpapers);
     }
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == WORKSHOP) {
+            workshopOpen = externalPicker = false;
+            workshopImportPending = result == RESULT_OK;
+            setSettingsVisible(settingsVisible);
+            importAfterWorkshop();
+            checkWorkshopDownload();
+            return;
+        }
+        if (request == CONFIG_EXPORT || request == CONFIG_EXPORT_UNIVERSAL || request == VOICE_IMPORT) {
+            String model = pendingConfigurationModel, wallpapers = pendingConfigurationWallpapers;
+            pendingConfigurationModel = pendingConfigurationWallpapers = null;
+            externalPicker = false;
+            setSettingsVisible(settingsVisible);
+            if (result == RESULT_OK && data != null && data.getData() != null && model != null && !importing) {
+                processConfigurationFile(request, model, wallpapers, data.getData());
+            }
+            return;
+        }
         if (request == WALLPAPER_PERMISSION_HELP) {
             if (result == RESULT_OK) changeWallpaper(false, true);
             else discardPreparedWallpaper();
@@ -451,13 +594,72 @@ public final class MainActivity extends Activity {
         }
         Uri selected = request == FOLDER ? pendingDocument : null;
         if (request == FOLDER) pendingDocument = null;
-        if (result != RESULT_OK || data == null || data.getData() == null || importing || player == null) return;
+        if (result != RESULT_OK || data == null || data.getData() == null || importing || isFinishing()
+                || isDestroyed()) return;
         Uri uri = data.getData();
-        if (request == ARCHIVE) {
-            startImport(uri, null, false);
-        } else if (request == FOLDER && selected != null) {
-            startImport(uri, selected, true);
+        if (request != ARCHIVE && (request != FOLDER || selected == null)) return;
+        Runnable task = () -> startImport(uri, selected, request == FOLDER);
+        if (player == null) {
+            pendingModelImport = task;
+            attachPlayer();
+        } else {
+            task.run();
         }
+    }
+
+    void pickConfigurationExport(String model, String wallpapers, String title, String format) {
+        if (wallpapers == null || wallpapers.length() > PortableConfig.CONFIG_LIMIT) return;
+        boolean universal = "base".equals(format);
+        if (!universal && !"config".equals(format)) return;
+        String extension = store.hasWorkshopSource(model) ? "wpk" : "lpk";
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("application/octet-stream").putExtra(Intent.EXTRA_TITLE,
+                        title.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_") + (universal ? "-base." : "-LuvPet.") + extension);
+        pickConfigurationFile(model, wallpapers, intent, universal ? CONFIG_EXPORT_UNIVERSAL : CONFIG_EXPORT);
+    }
+
+    void pickVoice(String model, String caption) {
+        if (caption == null || caption.length() > 500) return;
+        pickConfigurationFile(model, caption,
+                new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("audio/*"), VOICE_IMPORT);
+    }
+
+    private void pickConfigurationFile(String model, String wallpapers, Intent intent, int request) {
+        if (importing || externalPicker || wallpaperChanging || player == null || model == null || store.model(model) == null) return;
+        pendingConfigurationModel = model;
+        pendingConfigurationWallpapers = wallpapers;
+        externalPicker = true;
+        setSettingsVisible(settingsVisible);
+        if (launchPicker(intent, request)) return;
+        pendingConfigurationModel = pendingConfigurationWallpapers = null;
+        externalPicker = false;
+        setSettingsVisible(settingsVisible);
+        player.notice("系统未提供文件选择器");
+    }
+
+    private void processConfigurationFile(int request, String model, String wallpapers, Uri document) {
+        importing = true;
+        imports.submit(() -> {
+            String failure = null;
+            try {
+                if (request != VOICE_IMPORT) store.exportModel(model, document, wallpapers, request == CONFIG_EXPORT);
+                else store.addVoice(model, document, wallpapers == null ? "" : wallpapers);
+            } catch (Exception error) {
+                Log.w("BandoriLovePet", "Cannot process LovePet configuration file", error);
+                failure = error instanceof IOException ? error.getMessage() : "文件处理失败，请检查文件和可用空间。";
+            }
+            String message = failure;
+            runOnUiThread(() -> {
+                importing = false;
+                if (player == null || isDestroyed()) return;
+                if (message != null) player.notice(message);
+                else if (request != VOICE_IMPORT) player.notice("配置包已导出");
+                else {
+                    player.voiceImported();
+                    DesktopRuntime.signal("model");
+                }
+            });
+        });
     }
 
     private void requestFolder(Uri document, String message) {
@@ -497,6 +699,10 @@ public final class MainActivity extends Activity {
         imports.submit(() -> {
             try {
                 String entry = selected == null ? null : store.documentName(selected);
+                if (selected == null && "json".equals(ModelStore.extension(store.documentName(uri)))) {
+                    runOnUiThread(() -> requestFolder(uri, "请选择模型 JSON 所在的文件夹，以读取贴图、动作和子模型。"));
+                    return;
+                }
                 if (selected != null) store.verifySelectedDocument(uri, entry, selected);
                 store.importModel(uri, entry);
                 if (persistFolder) {
@@ -525,6 +731,7 @@ public final class MainActivity extends Activity {
         if (player == null) return;
         if (error == null) {
             player.refresh();
+            player.configurationImported();
             DesktopRuntime.signal("model");
         } else {
             player.progress(false);
@@ -534,6 +741,14 @@ public final class MainActivity extends Activity {
     }
 
     void updateSavedModel(int request, String id, int costume, boolean remove) {
+        updateSavedModel(request, id, costume, remove, null);
+    }
+
+    void deleteModelConfiguration(int request, String id, String index) {
+        updateSavedModel(request, id, -1, true, index);
+    }
+
+    private void updateSavedModel(int request, String id, int costume, boolean remove, String index) {
         if (player == null || isDestroyed()) return;
         PetWeb requester = player;
         if (importing) {
@@ -544,7 +759,8 @@ public final class MainActivity extends Activity {
         imports.submit(() -> {
             String failure = "";
             try {
-                if (remove) store.removeSaved(id);
+                if (remove && index != null) removeModelConfiguration(id, index);
+                else if (remove) store.removeSaved(id);
                 else store.useSaved(id, costume);
             } catch (Exception error) {
                 failure = error instanceof java.io.IOException ? error.getMessage() : "无法更新模型记录。";
@@ -562,6 +778,45 @@ public final class MainActivity extends Activity {
                 DesktopRuntime.signal("model");
             });
         });
+    }
+
+    private void removeModelConfiguration(String id, String index) throws Exception {
+        synchronized (store) {
+            if (id == null || store.recordedModel(id) == null) throw new IOException("模型记录无效");
+            JSONObject next = new JSONObject(index);
+            if (WallpaperSnapshot.modelIds(next.getJSONArray("models")).contains(id)) {
+                throw new IOException("请先移除该模型的全部壁纸记录");
+            }
+            WallpaperSnapshot applied = WallpaperSnapshot.applied(this);
+            if (applied != null && id.equals(applied.model())) {
+                WallpaperManager manager = WallpaperManager.getInstance(this);
+                if (hasWallpaper(WallpaperManager.FLAG_LOCK)) manager.clear(WallpaperManager.FLAG_LOCK);
+                if (hasWallpaper(WallpaperManager.FLAG_SYSTEM)) {
+                    if (wallpaperRecovery.hasPhoto()) wallpaperRecovery.restorePhoto();
+                    else manager.clear(WallpaperManager.FLAG_SYSTEM);
+                }
+                if (hasWallpaper(WallpaperManager.FLAG_SYSTEM) || hasWallpaper(WallpaperManager.FLAG_LOCK)) {
+                    throw new IOException("暂时无法退出该模型的动态壁纸，请退出壁纸后重试");
+                }
+                WallpaperSnapshot.clearInactiveApplied(this);
+                WallpaperSnapshot remaining = WallpaperSnapshot.applied(this);
+                if (remaining != null && id.equals(remaining.model())) throw new IOException("无法清理该模型的壁纸记录");
+            }
+            WallpaperSnapshot pending = WallpaperSnapshot.pending(this);
+            if (pending != null && id.equals(pending.model())) {
+                WallpaperOperations.finishPrepared(this, pending.request(), false, this::releaseWallpaperResources);
+            }
+            String key = WallpaperSnapshot.PRESET_INDEX_KEY;
+            JSONObject previous = WallpaperSnapshot.presetIndex(this);
+            if (!DesktopState.write(this, key, next.toString())) throw new IOException("无法更新壁纸记录");
+            try {
+                store.removeSaved(id);
+            } catch (IOException error) {
+                DesktopState.write(this, key, previous.toString());
+                throw error;
+            }
+            WallpaperSnapshot.dropRemovedPresetSnapshots(this, previous, next);
+        }
     }
 
     void captureWallpaperPreview(int request) {
@@ -617,19 +872,21 @@ public final class MainActivity extends Activity {
         awaitingUsageAccess = openUsageAccess(true);
     }
 
-    boolean chooseSceneFile(ValueCallback<Uri[]> callback, boolean video) {
+    boolean chooseSceneFile(ValueCallback<Uri[]> callback, boolean image, boolean video) {
         if (scenePicker != null) scenePicker.onReceiveValue(null);
         scenePicker = callback;
         externalPicker = true;
         setSettingsVisible(settingsVisible);
-        String mediaType = video ? "video/*" : "image/*";
-        if (launchPicker(new Intent(MediaStore.ACTION_PICK_IMAGES).setType(mediaType), SCENE_FILE)) return true;
+        boolean mixed = image && video;
+        String mediaType = mixed ? "*/*" : video ? "video/*" : "image/*";
+        if (!mixed && launchPicker(new Intent(MediaStore.ACTION_PICK_IMAGES).setType(mediaType), SCENE_FILE)) return true;
         Intent fallback = new Intent(SYSTEM_PHOTO_PICKER).setType(mediaType);
         ResolveInfo systemPicker = getPackageManager().resolveActivity(fallback, PackageManager.MATCH_SYSTEM_ONLY);
-        if (systemPicker != null && launchPicker(fallback.setClassName(
+        if (!mixed && systemPicker != null && launchPicker(fallback.setClassName(
                 systemPicker.activityInfo.packageName, systemPicker.activityInfo.name), SCENE_FILE)) return true;
         Intent files = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType(mediaType).addCategory(Intent.CATEGORY_OPENABLE)
-                .putExtra(Intent.EXTRA_MIME_TYPES, video ? new String[] {"video/mp4"} : new String[] {"image/png", "image/jpeg", "image/webp"})
+                .putExtra(Intent.EXTRA_MIME_TYPES, mixed ? new String[] {"image/png", "image/jpeg", "image/webp", "video/mp4"}
+                        : video ? new String[] {"video/mp4"} : new String[] {"image/png", "image/jpeg", "image/webp"})
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         if (launchPicker(files, SCENE_FILE)) return true;
         scenePicker.onReceiveValue(null);
@@ -648,6 +905,8 @@ public final class MainActivity extends Activity {
         synchronized (store) { return WallpaperSnapshot.captureEditor(this, store, model, costume, outfit, scene, settings); }
     }
 
+    ModelStore modelStore() { return store; }
+
     boolean updateWallpaperPresetIndex(String index) {
         synchronized (store) {
             try {
@@ -655,7 +914,7 @@ public final class MainActivity extends Activity {
                 JSONObject previousIndex = WallpaperSnapshot.presetIndex(this);
                 Set<String> next = WallpaperSnapshot.modelIds(nextIndex.getJSONArray("models"));
                 Set<String> previous = WallpaperSnapshot.modelIds(previousIndex.optJSONArray("models"));
-                if (!DesktopRuntime.write(this, WallpaperSnapshot.PRESET_INDEX_KEY, index)) return false;
+                if (!DesktopState.write(this, WallpaperSnapshot.PRESET_INDEX_KEY, index)) return false;
                 WallpaperSnapshot.dropRemovedPresetSnapshots(this, previousIndex, nextIndex);
                 for (String id : previous) if (!next.contains(id) && !imports.isShutdown()) {
                     imports.submit(() -> store.releaseUnusedWallpaperModel(id));
@@ -687,11 +946,14 @@ public final class MainActivity extends Activity {
         boolean applied = hasWallpaper(WallpaperManager.FLAG_SYSTEM);
         WallpaperSnapshot pending = WallpaperSnapshot.pending(this);
         if (wallpaperPicker == 0 && !wallpaperApplyAwaitingResult && !DesktopTile.Wallpaper.isQuietChange() && pending != null) {
-            int id = WallpaperManager.getInstance(this).getWallpaperId(WallpaperManager.FLAG_SYSTEM);
-            if (applied && id != pending.previousWallpaperId()) applyPreparedWallpaper();
-            else WallpaperSnapshot.clearPending(this);
+            if (WallpaperOperations.applicationConfirmed(this, applied, pending.previousWallpaperId(), false)) {
+                applyPreparedWallpaper(pending.request());
+            } else WallpaperOperations.finishPrepared(this, pending.request(), false, this::releaseWallpaperResources);
         }
         if (applied) keepLegacyWallpaper();
+        else if (wallpaperPicker == 0 && !wallpaperApplyAwaitingResult && !DesktopTile.Wallpaper.isQuietChange()) {
+            releaseWallpaperResources(WallpaperSnapshot.clearInactiveApplied(this));
+        }
     }
 
     private void keepLegacyWallpaper() {
@@ -700,50 +962,36 @@ public final class MainActivity extends Activity {
         if (legacy != null && legacy.apply(this)) DesktopRuntime.signal(WallpaperSnapshot.APPLIED_KEY);
     }
 
-    private boolean applyPreparedWallpaper() {
-        WallpaperSnapshot previous;
+    private boolean applyPreparedWallpaper(String request) {
+        if (request == null) return true;
         synchronized (store) {
-            WallpaperSnapshot pending = WallpaperSnapshot.pending(this);
-            if (pending == null) return true;
-            previous = WallpaperSnapshot.applied(this);
-            if (!pending.apply(this)) return false;
-            WallpaperSnapshot.clearPending(this);
+            if (!WallpaperOperations.finishPrepared(this, request, true, this::releaseWallpaperResources)) return false;
         }
-        DesktopRuntime.signal(WallpaperSnapshot.APPLIED_KEY);
         if (player != null) player.wallpaperPresetApplied();
-        releaseWallpaperResources(previous);
         return true;
     }
 
     private void discardPreparedWallpaper() {
-        WallpaperSnapshot pending;
+        String request = wallpaperApplyRequest;
+        wallpaperApplyRequest = null;
+        if (request == null) return;
         synchronized (store) {
-            pending = WallpaperSnapshot.pending(this);
-            if (pending == null) return;
-            WallpaperSnapshot.clearPending(this);
+            WallpaperOperations.finishPrepared(this, request, false, this::releaseWallpaperResources);
         }
-        releaseWallpaperResources(pending);
     }
 
     private void releaseWallpaperResources(WallpaperSnapshot previous) {
-        if (previous == null || frame == null) return;
-        frame.postDelayed(() -> {
+        if (previous == null) return;
+        Runnable cleanup = () -> {
             if (imports.isShutdown()) return;
-            imports.submit(() -> {
-                synchronized (store) {
-                    store.releaseUnusedWallpaperModel(previous.model());
-                    for (String id : previous.media()) {
-                        if (WallpaperSnapshot.keepsMedia(this, id)) continue;
-                        File media = WallpaperMedia.find(this, id);
-                        if (media != null) media.delete();
-                    }
-                }
-            });
-        }, 5_000);
+            imports.submit(() -> WallpaperOperations.releaseResources(this, store, previous));
+        };
+        if (frame == null) cleanup.run();
+        else frame.postDelayed(cleanup, 5_000);
     }
 
     private void changeWallpaper(boolean exit, boolean preferList) {
-        if (externalPicker || wallpaperChanging || isFinishing()) {
+        if (externalPicker || wallpaperChanging || DesktopTile.Wallpaper.isQuietChange() || isFinishing()) {
             updateWallpaperStatus();
             return;
         }
@@ -753,7 +1001,8 @@ public final class MainActivity extends Activity {
             if (applied) exitWallpaper();
             return;
         }
-        if (WallpaperSnapshot.pending(this) == null) {
+        WallpaperSnapshot pending = WallpaperSnapshot.pending(this);
+        if (pending == null) {
             updateWallpaperStatus();
             if (preferList && player != null && store.active() != null) player.runWallpaperTileAction(false);
             else wallpaperMessage("请先导入模型。");
@@ -761,6 +1010,7 @@ public final class MainActivity extends Activity {
         }
         WallpaperManager manager = WallpaperManager.getInstance(this);
         wallpaperApplyAwaitingResult = true;
+        wallpaperApplyRequest = pending.request();
         wallpaperApplySuccessPending = false;
         wallpaperApplyInitialId = applied ? manager.getWallpaperId(WallpaperManager.FLAG_SYSTEM) : -1;
         boolean supported = manager.isWallpaperSupported();
@@ -773,23 +1023,15 @@ public final class MainActivity extends Activity {
             return;
         }
         if (supported && !applied) {
-            rememberWallpaperBeforeApply(manager);
+            WallpaperOperations.rememberBeforeApply(this, wallpaperRecovery, manager);
         }
         if (!allowed) {
             fallbackFromWallpaperPreview();
         } else if (preferList || (Boolean.FALSE.equals(wallpaperDirectAllowed) && !wallpaperDirectNeedsCheck)) {
             openWallpaperList();
-        } else if (!launchWallpaperPicker(wallpaperPreview(new ComponentName(this, PetWallpaperService.class)),
+        } else if (!launchWallpaperPicker(WallpaperOperations.preview(new ComponentName(this, PetWallpaperService.class)),
                 WALLPAPER_PREVIEW)) {
             fallbackFromWallpaperPreview();
-        }
-    }
-
-    private void rememberWallpaperBeforeApply(WallpaperManager manager) {
-        int screen = WallpaperManager.FLAG_SYSTEM;
-        ComponentName previous = wallpaperComponent(screen);
-        if (!new ComponentName(this, PetWallpaperService.class).equals(previous)) {
-            wallpaperRecovery.rememberPrevious(manager.getWallpaperId(screen), previous);
         }
     }
 
@@ -803,11 +1045,6 @@ public final class MainActivity extends Activity {
         choosingWallpaperPhoto = externalPicker = false;
         setSettingsVisible(settingsVisible);
         offerWallpaperRestore();
-    }
-
-    private Intent wallpaperPreview(ComponentName component) {
-        return new Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER)
-                .putExtra(WallpaperManager.EXTRA_LIVE_WALLPAPER_COMPONENT, component);
     }
 
     private boolean launchWallpaperPicker(Intent intent, int request) {
@@ -883,8 +1120,7 @@ public final class MainActivity extends Activity {
     }
 
     private boolean wallpaperApplySucceeded(boolean applied, boolean confirmed) {
-        return applied && (confirmed || wallpaperApplyInitialId < 0
-                || WallpaperManager.getInstance(this).getWallpaperId(WallpaperManager.FLAG_SYSTEM) != wallpaperApplyInitialId);
+        return WallpaperOperations.applicationConfirmed(this, applied, wallpaperApplyInitialId, confirmed);
     }
 
     void updatePermissionStatus() {
@@ -961,7 +1197,7 @@ public final class MainActivity extends Activity {
 
     private void openWallpaperList() {
         wallpaperApplyAwaitingResult = true;
-        if (!launchWallpaperPicker(new Intent(WallpaperManager.ACTION_LIVE_WALLPAPER_CHOOSER), WALLPAPER_LIST)) {
+        if (!launchWallpaperPicker(WallpaperOperations.chooser(), WALLPAPER_LIST)) {
             offerWallpaperPermission();
         } else {
             RuntimeDiagnostics.event(this, RuntimeDiagnostics.Area.WALLPAPER_CHANGE, "已打开系统动态壁纸列表");
@@ -993,7 +1229,7 @@ public final class MainActivity extends Activity {
         if (previous != null) {
             alternative = "原动态壁纸";
             restore = () -> {
-                if (!launchWallpaperPicker(wallpaperPreview(previous), WALLPAPER_RESTORE)) offerWallpaperRestore();
+                if (!launchWallpaperPicker(WallpaperOperations.preview(previous), WALLPAPER_RESTORE)) offerWallpaperRestore();
             };
         } else if (wallpaperRecovery.hasPhoto()) {
             alternative = "使用原图";
@@ -1023,15 +1259,7 @@ public final class MainActivity extends Activity {
         updateWallpaperStatus();
         imports.submit(() -> {
             try {
-                WallpaperManager manager = WallpaperManager.getInstance(this);
-                int screen = WallpaperManager.FLAG_SYSTEM;
-                if (manager.getWallpaperId(screen) == expectedId && hasWallpaper(screen)) {
-                    if (!manager.isSetWallpaperAllowed()) throw new SecurityException("Wallpaper setting restricted");
-                    if (selected != null) wallpaperRecovery.rememberPhoto(expectedId, selected);
-                    if (manager.getWallpaperId(screen) == expectedId && hasWallpaper(screen)) {
-                        wallpaperRecovery.restorePhoto();
-                    }
-                }
+                WallpaperOperations.restorePhotoIfCurrent(this, wallpaperRecovery, expectedId, selected);
                 runOnUiThread(() -> verifyWallpaper(false, 0, true, 8));
             } catch (IOException | SecurityException error) {
                 Log.w("BandoriLovePet", "Could not restore wallpaper", error);
@@ -1061,10 +1289,6 @@ public final class MainActivity extends Activity {
         return WallpaperRecovery.isApplied(this, which);
     }
 
-    private ComponentName wallpaperComponent(int which) {
-        return WallpaperRecovery.activeComponent(this, which);
-    }
-
     void updateWallpaperStatus() {
         boolean applied = hasWallpaper(WallpaperManager.FLAG_SYSTEM);
         if (DesktopTile.Wallpaper.isQuietChange()) {
@@ -1077,6 +1301,7 @@ public final class MainActivity extends Activity {
         if (applied) {
             if (changedOutsidePicker) completeWallpaperApply();
         } else if (idle) {
+            releaseWallpaperResources(WallpaperSnapshot.clearInactiveApplied(this));
             if (changedOutsidePicker || wallpaperRecovery.exitChangedWallpaper()) completeWallpaperExit();
         }
         presentWallpaperResult();
@@ -1098,8 +1323,9 @@ public final class MainActivity extends Activity {
     }
 
     private void completeWallpaperApply() {
-        if (wallpaperApplyAwaitingResult && !applyPreparedWallpaper()) {
+        if (wallpaperApplyAwaitingResult && !applyPreparedWallpaper(wallpaperApplyRequest)) {
             wallpaperApplyAwaitingResult = false;
+            wallpaperApplyRequest = null;
             wallpaperMessage("无法保存壁纸配置，请检查可用存储空间后重试。");
             presentWallpaperResult();
             return;
@@ -1107,16 +1333,18 @@ public final class MainActivity extends Activity {
         keepLegacyWallpaper();
         RuntimeDiagnostics.event(this, RuntimeDiagnostics.Area.WALLPAPER_CHANGE, "壁纸已应用");
         wallpaperApplyAwaitingResult = false;
+        wallpaperApplyRequest = null;
         wallpaperRecovery.acknowledgeExit();
         wallpaperApplySuccessPending = true;
         presentWallpaperResult();
     }
 
     private void completeWallpaperExit() {
+        releaseWallpaperResources(WallpaperOperations.finishExit(this, wallpaperRecovery, false));
         RuntimeDiagnostics.event(this, RuntimeDiagnostics.Area.WALLPAPER_CHANGE, "壁纸已退出");
         wallpaperApplyAwaitingResult = false;
+        wallpaperApplyRequest = null;
         wallpaperApplySuccessPending = false;
-        wallpaperRecovery.confirmExit();
         presentWallpaperResult();
     }
 

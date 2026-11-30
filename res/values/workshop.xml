@@ -1,0 +1,20 @@
+<resources>
+    <string name="workshop_title">创意工坊</string>
+    <string name="workshop_back">返回</string>
+    <string name="workshop_github">GitHub</string>
+    <string name="workshop_search_hint">搜索角色或乐队</string>
+    <string name="workshop_search">搜索</string>
+    <string name="workshop_import">导入模型</string>
+    <string name="workshop_unavailable">暂时无法打开创意工坊。</string>
+    <string name="workshop_load_failed">部分或全部角色库加载失败，请重试。</string>
+    <string name="workshop_refresh_failed">暂时无法刷新，正在显示缓存内容。</string>
+    <string name="workshop_retry">重试</string>
+    <string name="workshop_no_browser">系统没有可打开此链接的应用。</string>
+    <string name="workshop_download_title">下载模型</string>
+    <string name="workshop_download_failed">暂时无法开始下载，请重试。</string>
+    <string name="workshop_transfer_waiting">等待系统下载，完成后自动加载。</string>
+    <string name="workshop_transfer_running">正在下载，完成后自动加载。</string>
+    <string name="workshop_transfer_percent">正在下载 %1$d%%</string>
+    <string name="workshop_transfer_importing">下载完成，正在导入…</string>
+    <string name="workshop_transfer_failed">下载失败，请回工坊重试。</string>
+</resources>

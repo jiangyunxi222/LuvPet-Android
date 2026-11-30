@@ -1,5 +1,6 @@
 package io.bandorilove.lovepet;
 
+import android.app.WallpaperManager;
 import android.content.Context;
 import android.util.Log;
 
@@ -14,11 +15,16 @@ import java.util.Set;
 final class WallpaperSnapshot {
     static final String SCENE_KEY = "wallpaper-scene-v1";
     static final String APPLIED_KEY = "wallpaper-applied-v1";
+    static final String FOLLOW_PAGE = "wallpaper-follow-page";
+    static final String TOUCH_RIPPLE = "wallpaper-touch-ripple";
+    static final String WORKSHOP_VARIABLES = "workshop-variables";
     static final String PRESET_INDEX_KEY = "wallpaper-preset-index";
     private static final String PRESET_KEY_PREFIX = "wallpaper-used-preset-";
     private static final String PENDING_KEY = "wallpaper-pending-v1";
-    private static final String[] OPTIONS = {"theme", "captionCardsEnabled", "touchMenuEnabled",
-            "thirdPartyMenuEnabled", "interactionFavoritesOnly", WallpaperTilt.SETTING, PetWallpaperService.GAZE_SETTING};
+    private static final String LAST_USED_PRESET_KEY = "wallpaper-last-used-preset";
+    private static final String[] OPTIONS = {"theme", "captionCardsEnabled", "touchMenuEnabled", "workshopBirthday",
+            "thirdPartyMenuEnabled", "nativeMenuEnabled", "interactionFavoritesOnly", WallpaperTilt.SETTING, PetWallpaperService.GAZE_SETTING,
+            FOLLOW_PAGE, TOUCH_RIPPLE};
     private final JSONObject data;
 
     private WallpaperSnapshot(JSONObject data) { this.data = data; }
@@ -44,6 +50,18 @@ final class WallpaperSnapshot {
     static WallpaperSnapshot applied(Context context) { return read(context, APPLIED_KEY); }
     static WallpaperSnapshot pending(Context context) { return read(context, PENDING_KEY); }
 
+    static WallpaperSnapshot forEngine(Context context, ModelStore store, boolean preview) {
+        WallpaperSnapshot pending = pending(context);
+        if (pending != null && (preview || WallpaperOperations.applicationConfirmed(context,
+                WallpaperRecovery.isApplied(context, WallpaperManager.FLAG_SYSTEM), pending.previousWallpaperId(), false))) {
+            return pending;
+        }
+        WallpaperSnapshot applied = applied(context);
+        if (applied != null) return applied;
+        if (pending != null && !preview) return pending;
+        return legacy(context, store);
+    }
+
     static boolean keepsModel(Context context, String id) {
         WallpaperSnapshot applied = applied(context), pending = pending(context);
         return (applied != null && id.equals(applied.model())) || (pending != null && id.equals(pending.model()))
@@ -68,7 +86,7 @@ final class WallpaperSnapshot {
 
     static JSONObject presetIndex(Context context) {
         try {
-            String index = DesktopRuntime.read(context, PRESET_INDEX_KEY);
+            String index = DesktopState.read(context, PRESET_INDEX_KEY);
             if (index != null) return new JSONObject(index);
         } catch (JSONException error) {
             Log.w("BandoriLovePet", "Cannot read wallpaper preset index", error);
@@ -88,7 +106,9 @@ final class WallpaperSnapshot {
 
     static String lastUsedPreset(Context context) {
         WallpaperSnapshot applied = applied(context);
-        return applied == null ? "" : applied.data.optString("lastUsedPreset");
+        if (applied != null) return applied.data.optString("lastUsedPreset");
+        String saved = DesktopState.read(context, LAST_USED_PRESET_KEY);
+        return saved == null ? "" : saved;
     }
 
     private static boolean hasPreset(JSONObject index, String id) {
@@ -103,7 +123,7 @@ final class WallpaperSnapshot {
         if (ids == null) return;
         for (int i = 0; i < ids.length(); i++) {
             String id = ids.optString(i);
-            if (id.matches("[a-z0-9-]{1,80}") && !hasPreset(next, id)) DesktopRuntime.remove(context, PRESET_KEY_PREFIX + id);
+            if (id.matches("[a-z0-9-]{1,80}") && !hasPreset(next, id)) DesktopState.remove(context, PRESET_KEY_PREFIX + id);
         }
     }
 
@@ -129,7 +149,7 @@ final class WallpaperSnapshot {
         }
     }
 
-    static boolean stage(Context context, ModelStore store, String encoded, String savedPreset, int previousWallpaperId) {
+    static synchronized boolean stage(Context context, ModelStore store, String encoded, String savedPreset, int previousWallpaperId) {
         try {
             WallpaperSnapshot snapshot = decode(encoded);
             File active = store.active();
@@ -143,7 +163,7 @@ final class WallpaperSnapshot {
                     snapshot.data.put("presetId", id);
                 }
             }
-            return snapshot.stage(context, previousWallpaperId);
+            return snapshot.stageLocked(context, previousWallpaperId);
         } catch (Exception error) {
             Log.w("BandoriLovePet", "Cannot prepare wallpaper", error);
             return false;
@@ -157,6 +177,12 @@ final class WallpaperSnapshot {
     }
 
     boolean stage(Context context, int previousWallpaperId) throws JSONException {
+        synchronized (WallpaperSnapshot.class) {
+            return stageLocked(context, previousWallpaperId);
+        }
+    }
+
+    private boolean stageLocked(Context context, int previousWallpaperId) throws JSONException {
         String id = data.optString("presetId");
         String lastUsed = lastUsedPreset(context);
         if (hasPreset(presetIndex(context), id)) {
@@ -177,7 +203,7 @@ final class WallpaperSnapshot {
         File active = store.active();
         if (active == null) return null;
         try {
-            String encoded = DesktopRuntime.read(context, SCENE_KEY);
+            String encoded = DesktopState.read(context, SCENE_KEY);
             return capture(context, store, active, -1, "", encoded == null ? new JSONArray() : new JSONArray(encoded), null);
         } catch (Exception error) {
             Log.w("BandoriLovePet", "Cannot restore the previous wallpaper configuration", error);
@@ -185,21 +211,37 @@ final class WallpaperSnapshot {
         }
     }
 
-    boolean apply(Context context) { return write(context, APPLIED_KEY); }
-    static void clearPending(Context context) { DesktopRuntime.write(context, PENDING_KEY, ""); }
+    boolean apply(Context context) {
+        synchronized (WallpaperSnapshot.class) {
+            return write(context, APPLIED_KEY);
+        }
+    }
+
+    static synchronized WallpaperSnapshot clearInactiveApplied(Context context) {
+        WallpaperSnapshot previous = applied(context);
+        if (previous == null || WallpaperRecovery.isApplied(context, WallpaperManager.FLAG_SYSTEM)
+                || WallpaperRecovery.isApplied(context, WallpaperManager.FLAG_LOCK)) return null;
+        if (!DesktopState.write(context, LAST_USED_PRESET_KEY, previous.data.optString("lastUsedPreset"))
+                || !DesktopState.write(context, APPLIED_KEY, "")) return null;
+        return previous;
+    }
+    static void clearPending(Context context) { DesktopState.write(context, PENDING_KEY, ""); }
 
     private static WallpaperSnapshot capture(Context context, ModelStore store, File active, int costume,
             String outfit, JSONArray scene, JSONObject inherited) throws Exception {
         String role = store.savedSession(active).getJSONObject("catalog").optString("id");
         JSONObject settings = new JSONObject();
         for (String option : OPTIONS) settings.put(option, setting(context, inherited, option));
+        String variables = inherited == null ? WorkshopVariables.read(active) : inherited.optString(WORKSHOP_VARIABLES, "{}");
+        if (!"{}".equals(variables)) settings.put(WORKSHOP_VARIABLES, variables);
         if (role.matches("[A-Za-z0-9_-]{1,80}")) {
-            for (String key : new String[]{"favorites:" + role, "performances:" + role}) {
-                settings.put(key, setting(context, inherited, key));
-            }
+            String performances = "performances:" + role;
+            settings.put("favorites:" + role, setting(context, inherited, "favorites:" + role));
+            settings.put(performances, inherited == null ? store.performances(active.getName(), role)
+                    : inherited.optString(performances, null));
             if (costume < 0) {
                 String key = "costume:" + role;
-                String saved = DesktopRuntime.read(context, key);
+                String saved = DesktopState.read(context, key);
                 costume = saved == null ? context.getSharedPreferences("player", Context.MODE_PRIVATE).getInt(key, -1)
                         : Integer.parseInt(saved);
             }
@@ -209,11 +251,11 @@ final class WallpaperSnapshot {
     }
 
     private static String setting(Context context, JSONObject inherited, String key) {
-        return inherited == null ? DesktopRuntime.read(context, key) : inherited.optString(key, null);
+        return inherited == null ? DesktopState.read(context, key) : inherited.optString(key, null);
     }
 
     private static WallpaperSnapshot read(Context context, String key) {
-        String value = DesktopRuntime.read(context, key);
+        String value = DesktopState.read(context, key);
         try {
             return decode(value);
         } catch (JSONException error) {
@@ -232,5 +274,5 @@ final class WallpaperSnapshot {
         return new WallpaperSnapshot(data);
     }
 
-    private boolean write(Context context, String key) { return DesktopRuntime.write(context, key, data.toString()); }
+    private boolean write(Context context, String key) { return DesktopState.write(context, key, data.toString()); }
 }

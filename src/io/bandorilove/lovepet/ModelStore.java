@@ -5,6 +5,8 @@ import android.database.Cursor;
 import android.net.Uri;
 import android.provider.DocumentsContract;
 import android.provider.DocumentsContract.Document;
+import android.util.AtomicFile;
+import android.util.Log;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -20,30 +22,21 @@ import java.util.zip.ZipFile;
 final class ModelStore {
     static final long MAX_BYTES = 2L * 1024 * 1024 * 1024;
     static final int JSON_LIMIT = 12 * 1024 * 1024;
-    static final String CORE2 = "live2d.min.js";
-    static final String CORE3 = "live2dcubismcore.min.js";
-    private static final String CORE3_URL = "https://cubism.live2d.com/sdk-web/cubismcore/live2dcubismcore.min.js";
-    private static final String CORE3_DOWNLOAD_SHA = "25ae938cb4fe282ce189b357bcc97e603d1e1f7ec78bf04150d401c23cdc792f";
-    private static final int RUNTIME_LIMIT = 512_000;
-    static final Map<String, String> RUNTIME = Map.of(
-        CORE2, "e4ea1f18bdd44b65394ffd5a1bab16982e88757d45134d1bd0737c8a6b3ddd08",
-        CORE3, "913e10e881aa7abec8e65bbb8c2540db3fe9acf987c7537befa521f8a7f51009");
-    static final Set<String> MEDIA = Set.of("moc", "moc3", "json", "mtn",
+    static final Set<String> RUNTIME = Set.of("live2d.min.js", "live2dcubismcore.min.js");
+    static final Set<String> MEDIA = Set.of("moc", "moc3", "json", "mtn", "skel", "atlas",
         "png", "jpg", "jpeg", "webp", "wav", "mp3", "ogg", "m4a", "flac");
     private final Context context;
     private final File models;
-    private final File runtimes;
     private final android.content.SharedPreferences prefs;
 
     ModelStore(Context context) {
         this.context = context;
         models = new File(context.getFilesDir(), "models");
-        runtimes = new File(context.getFilesDir(), "runtimes");
         prefs = context.getSharedPreferences("models", Context.MODE_PRIVATE);
     }
 
     File active() {
-        String name = DesktopRuntime.isDesktop() ? DesktopRuntime.read(context, "active") : null;
+        String name = DesktopRuntime.isDesktop() ? DesktopState.read(context, "active") : null;
         if (name == null) name = prefs.getString("active", "");
         return model(name);
     }
@@ -57,12 +50,17 @@ final class ModelStore {
         return prefs.contains("saved:" + id) ? model(id) : null;
     }
 
+    synchronized File recordedCover(String id) throws IOException {
+        File folder = recordedModel(id);
+        return folder == null ? null : WorkshopPackage.thumbnail(folder);
+    }
+
     String archiveExtension(File model) {
         try {
             String source = new JSONObject(prefs.getString("saved:" + model.getName(), "{}"))
                     .optString("sourceName");
             String format = extension(source);
-            return Set.of("zip", "lpk", "wpk").contains(format) ? format.toUpperCase(Locale.ROOT) : "";
+            return Set.of("zip", "lpk", "wpk", "json").contains(format) ? format.toUpperCase(Locale.ROOT) : "";
         } catch (JSONException ignored) {
             return "";
         }
@@ -72,9 +70,381 @@ final class ModelStore {
         return id.matches("[0-9a-f-]{36}") ? new File(models, id) : null;
     }
 
-    JSONObject savedSession(File folder) throws Exception {
+    private File performanceFile(File model) {
+        return new File(model, PortableConfig.PERFORMANCES);
+    }
+
+    synchronized String performances(String id, String role) {
+        File folder = model(id);
+        if (folder == null) return null;
+        File file = performanceFile(folder);
+        if (!file.isFile()) file = new File(folder, "performances.json");
+        try (InputStream input = new FileInputStream(file)) {
+            return new String(readBytes(input, 512 * 1024), StandardCharsets.UTF_8);
+        } catch (FileNotFoundException absent) {
+            return role.matches("[A-Za-z0-9_-]{1,80}") ? DesktopState.read(context, "performances:" + role) : null;
+        } catch (IOException error) {
+            Log.w("BandoriLovePet", "Cannot read model performances", error);
+            return null;
+        }
+    }
+
+    synchronized boolean setPerformances(String id, String value) {
+        File folder = model(id);
+        return folder != null && (prefs.contains("saved:" + id) || id.equals(prefs.getString("active", "")))
+                && writePerformances(folder, value);
+    }
+
+    private boolean writePerformances(File folder, String value) {
+        byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+        if (bytes.length > 512 * 1024) return false;
+        return writeTextAtomically(performanceFile(folder), value);
+    }
+
+    private static boolean writeTextAtomically(File path, String value) {
+        byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+        AtomicFile file = new AtomicFile(path);
+        FileOutputStream output = null;
+        try {
+            mkdir(path.getParentFile());
+            output = file.startWrite();
+            output.write(bytes);
+            file.finishWrite(output);
+            return true;
+        } catch (IOException error) {
+            if (output != null) file.failWrite(output);
+            Log.w("BandoriLovePet", "Cannot save model configuration", error);
+            return false;
+        }
+    }
+
+    synchronized void addVoice(String id, Uri uri, String caption) throws Exception {
+        File folder = recordedModel(id);
+        if (folder == null) throw new IOException("请先选择一个已导入的模型");
+        JSONObject session = savedSession(folder);
+        if (session.optBoolean("limited")) throw new IOException("当前模型没有可用工作台");
+        JSONObject catalog = session.getJSONObject("catalog");
+        JSONArray voices = catalog.optJSONArray("voices");
+        if (voices == null) {
+            voices = new JSONArray();
+            catalog.put("voices", voices);
+        }
+        int voiceId = 0;
+        for (int i = 0; i < voices.length(); i++) voiceId = Math.max(voiceId, voices.getJSONObject(i).getInt("id") + 1);
+        String sourceName = documentName(uri);
+        String title = sourceName.isBlank() ? "自定义语音" : sourceName.replaceFirst("\\.[^.]+$", "");
+        String token = UUID.randomUUID().toString();
+        File temp = new File(folder, PortableConfig.VOICES + token + ".pending");
+        File voice = null;
+        try {
+            try (InputStream input = context.getContentResolver().openInputStream(uri)) {
+                if (input == null) throw new IOException("无法打开音频");
+                copy(input, temp, WallpaperMedia.MAX_BYTES, null);
+            }
+            String extension;
+            try (InputStream input = new FileInputStream(temp)) {
+                byte[] header = new byte[16];
+                int count = input.read(header);
+                extension = ViewerPackage.suffix(header, count, "sound");
+            }
+            String relative = PortableConfig.VOICES + token + extension;
+            voice = new File(folder, relative);
+            if (!temp.renameTo(voice)) throw new IOException("无法保存语音文件");
+            voices.put(new JSONObject().put("id", voiceId).put("flag", "user-voice-" + token)
+                    .put("name", title).put("file", relative).put("performanceOnly", true).put("caption", caption));
+            if (!writeTextAtomically(new File(folder, "session.json"), session.toString())) {
+                throw new IOException("无法保存语音配置");
+            }
+            voice = null;
+        } finally {
+            temp.delete();
+            if (voice != null) voice.delete();
+        }
+    }
+
+    synchronized boolean updateVoiceCaption(String model, String flag, String caption) throws Exception {
+        File folder = recordedModel(model);
+        if (folder == null || caption.length() > 500) return false;
+        JSONObject session = savedSession(folder);
+        JSONArray voices = session.getJSONObject("catalog").optJSONArray("voices");
+        if (voices == null) return false;
+        for (int i = 0; i < voices.length(); i++) {
+            JSONObject voice = voices.getJSONObject(i);
+            if (voice.optBoolean("performanceOnly") && !voice.optBoolean("archived") && flag.equals(voice.optString("flag"))) {
+                voice.put("caption", caption);
+                return writeTextAtomically(new File(folder, "session.json"), session.toString());
+            }
+        }
+        return false;
+    }
+
+    synchronized boolean removeVoice(String model, String flag) throws Exception {
+        File folder = recordedModel(model);
+        if (folder == null) return false;
+        JSONObject session = savedSession(folder);
+        JSONObject catalog = session.getJSONObject("catalog");
+        JSONArray voices = catalog.optJSONArray("voices");
+        if (voices == null) return false;
+        for (int i = 0; i < voices.length(); i++) {
+            JSONObject voice = voices.getJSONObject(i);
+            String path = voice.optString("file");
+            if (!voice.optBoolean("performanceOnly") || voice.optBoolean("archived")
+                    || !flag.equals(voice.optString("flag")) || !path.startsWith(PortableConfig.VOICES)) continue;
+            File audio = new File(folder, safe(path));
+            String role = catalog.getString("id");
+            boolean retained = wallpaperUsesVoice(folder, role, flag);
+            if (retained) voice.put("archived", true);
+            else voices.remove(i);
+            String previous = performances(model, role);
+            if (previous != null) {
+                JSONObject settings = new JSONObject(previous);
+                removeVoiceFromGroups(settings.optJSONObject("groups"), flag);
+                if (!writePerformances(folder, settings.toString())) return false;
+            }
+            if (!writeTextAtomically(new File(folder, "session.json"), session.toString())) {
+                if (previous != null) writePerformances(folder, previous);
+                return false;
+            }
+            if (!retained) audio.delete();
+            return true;
+        }
+        return false;
+    }
+
+    private boolean wallpaperUsesVoice(File folder, String role, String flag) throws Exception {
+        String key = "performances:" + role;
+        for (WallpaperSnapshot snapshot : new WallpaperSnapshot[]{WallpaperSnapshot.applied(context), WallpaperSnapshot.pending(context)}) {
+            if (snapshot != null && folder.getName().equals(snapshot.model()) && hasVoice(snapshot.setting(key), flag)) return true;
+        }
+        for (String path : List.of(PortableConfig.WALLPAPERS, PortableConfig.IMPORTED)) {
+            File saved = new File(folder, path);
+            if (!saved.isFile()) continue;
+            try (InputStream input = new FileInputStream(saved)) {
+                JSONArray records = new JSONArray(new String(readBytes(input, PortableConfig.CONFIG_LIMIT), StandardCharsets.UTF_8));
+                for (int i = 0; i < records.length(); i++) {
+                    JSONObject settings = records.getJSONObject(i).getJSONObject("snapshot").getJSONObject("settings");
+                    if (hasVoice(settings.optString(key, null), flag)) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private void releaseArchivedVoices(String model) {
+        File folder = recordedModel(model);
+        if (folder == null) return;
+        try {
+            JSONObject session = savedSession(folder);
+            JSONObject catalog = session.getJSONObject("catalog");
+            JSONArray voices = catalog.optJSONArray("voices");
+            if (voices == null) return;
+            List<File> removed = new ArrayList<>();
+            for (int i = voices.length() - 1; i >= 0; i--) {
+                JSONObject voice = voices.getJSONObject(i);
+                String path = voice.optString("file");
+                if (!voice.optBoolean("performanceOnly") || !voice.optBoolean("archived")
+                        || !path.startsWith(PortableConfig.VOICES)
+                        || wallpaperUsesVoice(folder, catalog.getString("id"), voice.getString("flag"))) continue;
+                removed.add(new File(folder, safe(path)));
+                voices.remove(i);
+            }
+            if (!removed.isEmpty() && writeTextAtomically(new File(folder, "session.json"), session.toString())) {
+                for (File audio : removed) if (audio.isFile() && !audio.delete()) Log.w("LovePet", "无法清理已删除的语音");
+            }
+        } catch (Exception error) {
+            Log.w("LovePet", "无法更新已删除的语音", error);
+        }
+    }
+
+    private static boolean hasVoice(String data, String flag) throws JSONException {
+        if (data == null) return false;
+        return removeVoiceFromGroups(new JSONObject(data).optJSONObject("groups"), flag);
+    }
+
+    private static boolean removeVoiceFromGroups(JSONObject groups, String flag) {
+        if (groups == null) return false;
+        boolean found = false;
+        for (Iterator<String> keys = groups.keys(); keys.hasNext();) {
+            String key = keys.next();
+            JSONArray list = groups.optJSONArray(key);
+            if (list != null) {
+                for (int i = list.length() - 1; i >= 0; i--) {
+                    JSONObject group = list.optJSONObject(i);
+                    JSONObject tracks = group == null ? null : group.optJSONObject("tracks");
+                    if (tracks == null || !flag.equals(tracks.optString("voice"))) continue;
+                    found = true;
+                    tracks.remove("voice");
+                    if (tracks.length() == 0) list.remove(i);
+                }
+                if (list.length() == 0) keys.remove();
+            } else {
+                JSONObject tracks = groups.optJSONObject(key);
+                if (tracks == null || !flag.equals(tracks.optString("voice"))) continue;
+                found = true;
+                tracks.remove("voice");
+                if (tracks.length() == 0) keys.remove();
+            }
+        }
+        return found;
+    }
+
+    synchronized boolean hasWorkshopSource(String id) {
+        File folder = model(id);
+        return folder != null && new File(folder, WorkshopPackage.SOURCE_FILE).isFile();
+    }
+
+    synchronized void exportModel(String id, Uri destination, String records, boolean includeConfig) throws Exception {
+        File folder = model(id);
+        if (folder == null) throw new IOException("模型文件已失效");
+        File base = new File(folder, WorkshopPackage.SOURCE_FILE);
+        JSONObject session = savedSession(folder);
+        if (!includeConfig && !base.isFile() && session.optBoolean("hasAssetOverrides"))
+            throw new IOException("请重新导入原始工坊包后导出通用底包");
+        JSONArray wallpapers = includeConfig ? new JSONArray(records) : new JSONArray();
+        try (OutputStream output = context.getContentResolver().openOutputStream(destination, "wt")) {
+            if (output == null) throw new IOException("无法打开导出的文件");
+            if (base.isFile()) {
+                try (ZipSource source = new ZipSource(base)) {
+                    WorkshopPackage.export(context, source, folder, session, wallpapers, output, includeConfig);
+                }
+            } else {
+                PortableConfig.export(context, folder, session, wallpapers, output, includeConfig);
+            }
+        }
+    }
+
+    synchronized boolean storeConfigurationWallpapers(String raw) throws Exception {
+        if (raw.length() > PortableConfig.CONFIG_LIMIT) return false;
+        JSONArray records = new JSONArray(raw);
+        Map<String, JSONArray> byModel = new HashMap<>();
+        for (int i = 0; i < records.length(); i++) {
+            JSONObject item = records.getJSONObject(i);
+            JSONObject snapshot = item.optJSONObject("snapshot");
+            if (snapshot != null) byModel.computeIfAbsent(snapshot.getString("model"), key -> new JSONArray()).put(item);
+        }
+        File[] folders = models.listFiles(File::isDirectory);
+        List<String> changed = new ArrayList<>();
+        if (folders != null) for (File folder : folders) {
+            File file = new File(folder, PortableConfig.WALLPAPERS);
+            JSONArray values = byModel.get(folder.getName());
+            if (values == null) {
+                if (!file.isFile()) continue;
+                if (!file.delete()) return false;
+            } else if (!writeTextAtomically(file, values.toString())) {
+                return false;
+            }
+            changed.add(folder.getName());
+        }
+        for (String model : changed) releaseArchivedVoices(model);
+        return true;
+    }
+
+    synchronized JSONArray importedWallpapers() throws Exception {
+        JSONArray result = new JSONArray();
+        File[] folders = models.listFiles(File::isDirectory);
+        if (folders == null) return result;
+        for (File folder : folders) {
+            File file = new File(folder, PortableConfig.IMPORTED);
+            if (!file.isFile() || recordedModel(folder.getName()) == null) continue;
+            try (InputStream input = new FileInputStream(file)) {
+                JSONArray records = new JSONArray(new String(readBytes(input, PortableConfig.CONFIG_LIMIT), StandardCharsets.UTF_8));
+                for (int i = 0; i < records.length(); i++) result.put(records.getJSONObject(i));
+            }
+        }
+        return result;
+    }
+
+    synchronized void acknowledgeImportedWallpapers(String ids) throws JSONException {
+        JSONArray records = new JSONArray(ids);
+        for (int i = 0; i < records.length(); i++) {
+            File folder = recordedModel(records.getString(i));
+            if (folder != null) new File(folder, PortableConfig.IMPORTED).delete();
+        }
+    }
+
+    synchronized boolean migratePerformances(String role, String value) {
+        if (!role.matches("[A-Za-z0-9_-]{1,80}")) return false;
+        Set<String> retained = new HashSet<>(WallpaperSnapshot.presetModels(context));
+        WallpaperSnapshot applied = WallpaperSnapshot.applied(context), pending = WallpaperSnapshot.pending(context);
+        if (applied != null) retained.add(applied.model());
+        if (pending != null) retained.add(pending.model());
+        retained.add(prefs.getString("active", ""));
+        for (String key : prefs.getAll().keySet()) {
+            if (key.startsWith("saved:")) retained.add(key.substring("saved:".length()));
+        }
+        try {
+            for (String id : retained) {
+                File folder = model(id);
+                if (folder == null || performanceFile(folder).exists() || new File(folder, "performances.json").isFile()) continue;
+                if (role.equals(savedSession(folder).getJSONObject("catalog").optString("id"))
+                        && !writePerformances(folder, value)) return false;
+            }
+            return true;
+        } catch (Exception error) {
+            Log.w("BandoriLovePet", "Cannot migrate model performances", error);
+            return false;
+        }
+    }
+
+    synchronized void migrateDesktopPerformances() {
+        File[] folders = models.listFiles(File::isDirectory);
+        if (folders != null) for (File folder : folders) {
+            File legacy = new File(folder, "performances.json");
+            if (!legacy.isFile()) continue;
+            try {
+                File destination = performanceFile(folder);
+                mkdir(destination.getParentFile());
+                if (destination.isFile()) legacy.delete();
+                else legacy.renameTo(destination);
+            } catch (IOException error) {
+                Log.w("BandoriLovePet", "Cannot move older package performances", error);
+            }
+        }
+        for (String role : DesktopState.legacyPerformanceRoles(context)) {
+            String key = "performances:" + role;
+            String value = DesktopState.read(context, key);
+            if (value != null && migratePerformances(role, value)) DesktopState.remove(context, key);
+        }
+    }
+
+    synchronized void releaseUnreferencedPerformanceModels() {
+        File[] folders = models.listFiles();
+        if (folders == null) return;
+        for (File folder : folders) {
+            if (performanceFile(folder).exists() || new File(folder, "performances.json").isFile()) {
+                releaseUnusedWallpaperModel(folder.getName());
+            }
+        }
+    }
+
+    JSONObject savedSession(File folder) throws IOException, JSONException {
+        JSONObject session;
         try (InputStream input = new FileInputStream(new File(folder, "session.json"))) {
-            return new JSONObject(new String(readBytes(input, JSON_LIMIT), StandardCharsets.UTF_8));
+            session = new JSONObject(new String(readBytes(input, JSON_LIMIT), StandardCharsets.UTF_8));
+        }
+        try {
+            ViewerWorkbench.recoverAttachedWorkbench(folder, session);
+        } catch (Exception unavailable) {
+            Log.w("LuvPet", "Could not refresh the workbench for this model", unavailable);
+        }
+        return session;
+    }
+
+    InputStream sessionForWeb(File folder) throws IOException {
+        if (!new File(folder, "plain/viewer.json").isFile()) {
+            return new FileInputStream(new File(folder, "session.json"));
+        }
+        try {
+            JSONObject session = savedSession(folder);
+            ViewerWorkbench.validateExpressions(folder, session);
+            try {
+                ViewerWorkbench.restoreActionLabels(folder, session);
+            } catch (IOException | JSONException unavailable) {
+                Log.w("LuvPet", "Could not recover authored action labels", unavailable);
+            }
+            return new ByteArrayInputStream(session.toString().getBytes(StandardCharsets.UTF_8));
+        } catch (JSONException invalid) {
+            throw new IOException("无法读取模型工作台", invalid);
         }
     }
 
@@ -123,29 +493,38 @@ final class ModelStore {
         try {
             catalog = savedSession(folder).getJSONObject("catalog");
             JSONArray costumes = catalog.getJSONArray("costumes");
-            for (int i = 0; i < costumes.length(); i++) {
-                JSONObject item = costumes.getJSONObject(i);
-                String path = safe(item.getString("file"));
-                try (InputStream input = new FileInputStream(new File(folder, path))) {
-                    JSONObject model = new JSONObject(new String(readBytes(input, JSON_LIMIT), StandardCharsets.UTF_8));
-                    boolean modern = item.getBoolean("cubism3");
-                    JSONObject refs = modern ? model.getJSONObject("FileReferences") : model;
-                    checkSavedAsset(folder, path, refs.getString(modern ? "Moc" : "model"));
-                    JSONArray textures = refs.getJSONArray(modern ? "Textures" : "textures");
-                    for (int t = 0; t < textures.length(); t++) checkSavedAsset(folder, path, textures.getString(t));
-                    if (runtime(modern ? CORE3 : CORE2) == null) throw new IOException("运行库丢失");
-                }
-            }
+            for (int i = 0; i < costumes.length(); i++) validateCostume(folder, costumes.getJSONObject(i));
         } catch (Exception error) {
             throw new IOException("模型资源已失效，请重新导入。", error);
         }
         if (!prefs.edit().putString("active", id).commit()) throw new IOException("无法切换模型");
         if (costume >= 0 && catalog.has("id")) {
             String key = "costume:" + catalog.optString("id");
-            if (catalog.optString("id").matches("[A-Za-z0-9_-]{1,80}")) DesktopRuntime.write(context, key, Integer.toString(costume));
+            if (catalog.optString("id").matches("[A-Za-z0-9_-]{1,80}")) DesktopState.write(context, key, Integer.toString(costume));
             context.getSharedPreferences("player", Context.MODE_PRIVATE).edit().putInt(key, costume).apply();
         }
-        DesktopRuntime.write(context, "active", id);
+        DesktopState.write(context, "active", id);
+    }
+
+    static void validateCostume(File folder, JSONObject item) throws Exception {
+        String path = safe(item.getString("file"));
+        try (InputStream input = new FileInputStream(new File(folder, path))) {
+            JSONObject model = new JSONObject(new String(readBytes(input, JSON_LIMIT), StandardCharsets.UTF_8));
+            boolean spine = model.optInt("type") == 9;
+            if (spine != item.optBoolean("spine")) throw new IOException("Spine 模型类型与配置不一致");
+            if (spine) {
+                ViewerPackage.mapSpineAssets(model, (asset, kind) -> {
+                    checkSavedAsset(folder, path, asset);
+                    return asset;
+                });
+                return;
+            }
+            boolean modern = item.getBoolean("cubism3");
+            JSONObject refs = modern ? model.getJSONObject("FileReferences") : model;
+            checkSavedAsset(folder, path, refs.getString(modern ? "Moc" : "model"));
+            JSONArray textures = refs.getJSONArray(modern ? "Textures" : "textures");
+            for (int i = 0; i < textures.length(); i++) checkSavedAsset(folder, path, textures.getString(i));
+        }
     }
 
     private static void checkSavedAsset(File folder, String modelPath, String reference) throws IOException {
@@ -161,20 +540,19 @@ final class ModelStore {
         boolean active = id.equals(prefs.getString("active", ""));
         if (active) edit.remove("active");
         if (!edit.commit()) throw new IOException("无法删除模型记录");
-        if (active) DesktopRuntime.write(context, "active", "");
+        if (active) DesktopState.write(context, "active", "");
         releaseUnusedWallpaperModel(id);
     }
 
     synchronized void releaseUnusedWallpaperModel(String id) {
         File folder = savedFolder(id);
-        if (folder == null || prefs.contains("saved:" + id) || id.equals(prefs.getString("active", ""))
-                || WallpaperSnapshot.keepsModel(context, id)) return;
+        if (folder == null) return;
+        if (prefs.contains("saved:" + id)) {
+            releaseArchivedVoices(id);
+            return;
+        }
+        if (id.equals(prefs.getString("active", "")) || WallpaperSnapshot.keepsModel(context, id)) return;
         delete(folder);
-    }
-
-    File runtime(String name) {
-        File file = new File(runtimes, name);
-        return RUNTIME.containsKey(name) && file.isFile() ? file : null;
     }
 
     String documentName(Uri uri) {
@@ -210,214 +588,84 @@ final class ModelStore {
     }
 
     synchronized void importModel(Uri uri, String entry) throws Exception {
+        String sourceName = entry == null ? documentName(uri) : entry;
+        String format = extension(sourceName);
+        installModel(uri, sourceName, null, staged -> {
+            if (entry == null) {
+                if (!Set.of("wpk", "lpk").contains(format)) throw new IOException(RolePackage.PICK_MODEL);
+                try (InputStream stream = context.getContentResolver().openInputStream(uri)) {
+                    return importArchive(stream, staged, format, null);
+                }
+            }
+            try (TreeSource tree = new TreeSource(context, uri)) {
+                if (format.equals("json")) return ViewerPackage.loadJson(tree, staged, entry);
+                if (!format.equals("lpk")) throw new IOException(RolePackage.PICK_MODEL);
+                JSONObject workshop = tree.has("config.json") ? tree.object("config.json") : null;
+                try (InputStream stream = tree.open(entry)) {
+                    return importArchive(stream, staged, format, workshop);
+                }
+            }
+        });
+    }
+
+    synchronized void importWorkshopDownload(WorkshopDownload.Job download) throws Exception {
+        if (download.token.equals(prefs.getString("lastWorkshopDownload", null))) {
+            DesktopState.write(context, "active", prefs.getString("active", ""));
+            return;
+        }
+        try (InputStream stream = WorkshopDownload.open(context, download)) {
+            installModel(null, download.name, download.token,
+                    staged -> importArchive(stream, staged, extension(download.name), null));
+        }
+    }
+
+    synchronized boolean takeWorkshopModelResult(String model) {
+        if (!model.equals(prefs.getString("workshopModelToShow", null))) return false;
+        prefs.edit().remove("workshopModelToShow").apply();
+        return true;
+    }
+
+    private interface ArchiveLoader {
+        JSONObject load(File staged) throws Exception;
+    }
+
+    private void installModel(Uri source, String sourceName, String downloadToken, ArchiveLoader loader) throws Exception {
         rememberCurrentModel();
         File staged = new File(models, UUID.randomUUID().toString());
         mkdir(staged);
         boolean installed = false;
         try {
-            JSONObject session;
-            if (entry != null) {
-                if (!extension(entry).equals("lpk")) throw new IOException("请选择 ZIP、LPK 或 WPK 模型包。");
-                try (TreeSource tree = new TreeSource(context, uri)) {
-                    JSONObject workshop = tree.has("config.json") ? tree.object("config.json") : null;
-                    File incoming = new File(staged, "incoming.lpk");
-                    try (InputStream stream = tree.open(entry)) {
-                        copy(stream, incoming, MAX_BYTES, null);
-                    }
-                    try (ZipSource source = new ZipSource(incoming)) {
-                        session = ViewerPackage.loadLpk(source, staged, workshop);
-                    }
-                    if (!incoming.delete()) throw new IOException("无法清理临时模型包");
-                }
-            } else {
-                String name = documentName(uri);
-                String extension = extension(name);
-                if (!Set.of("zip", "lpk", "wpk").contains(extension)) {
-                    throw new IOException("请选择 ZIP、LPK 或 WPK 模型包。");
-                }
-                File incoming = new File(staged, "incoming." + extension);
-                try (InputStream stream = context.getContentResolver().openInputStream(uri)) {
-                    if (stream == null) throw new IOException("无法打开文件");
-                    copy(stream, incoming, MAX_BYTES, null);
-                }
-                try (ZipSource source = new ZipSource(incoming)) {
-                    if (extension.equals("zip")) {
-                        session = indexed(source, rolePrefix(source), staged);
-                    } else {
-                        session = ViewerPackage.load(source, staged, extension, this::loadViewerRole);
-                    }
-                }
-                if (!incoming.delete()) throw new IOException("无法清理临时模型包");
-            }
-            requireRuntime(session);
+            JSONObject session = loader.load(staged);
             session.put("version", staged.getName());
             writeJson(new File(staged, "session.json"), session);
-            String sourceName = entry != null ? entry : documentName(uri);
-            JSONObject item = historyItem(staged, session, uri, sourceName);
-            if (!prefs.edit().putString("active", staged.getName())
-                    .putString("saved:" + staged.getName(), item.toString()).commit()) {
-                throw new IOException("无法保存当前模型");
+            JSONObject item = historyItem(staged, session, source, sourceName);
+            android.content.SharedPreferences.Editor update = prefs.edit().putString("active", staged.getName())
+                    .putString("saved:" + staged.getName(), item.toString());
+            if (downloadToken != null) {
+                update.putString("lastWorkshopDownload", downloadToken)
+                        .putString("workshopModelToShow", staged.getName());
             }
+            if (!update.commit()) throw new IOException("无法保存当前模型");
             installed = true;
-            DesktopRuntime.write(context, "active", staged.getName());
+            PortableConfig.restorePersonal(context, session);
+            DesktopState.write(context, "active", staged.getName());
         } finally {
             if (!installed) delete(staged);
         }
     }
 
-    private JSONObject indexed(ZipSource source, String prefix, File folder) throws Exception {
-        JSONObject manifest = source.object(prefix + "manifest.json");
-        if (MobileRolePackage.FORMAT.equals(manifest.optString("format"))) {
-            if (!prefix.isEmpty()) throw new IOException("手机版角色包的 manifest.json 必须放在 ZIP 根目录。");
-            return loadMobileRole(source, manifest, folder, false);
+    private static JSONObject importArchive(InputStream stream, File staged, String format, JSONObject workshop) throws Exception {
+        if (stream == null) throw new IOException("无法打开文件");
+        File incoming = new File(staged, "incoming." + format);
+        copy(stream, incoming, MAX_BYTES, null);
+        JSONObject session;
+        try (ZipSource source = new ZipSource(incoming)) {
+            session = RolePackage.loadArchive(source, staged, format, workshop);
         }
-        JSONObject session = prepareIndexed(source, prefix, folder, null);
-        installRuntime(source, prefix + "ControlPanel/web/vendor/", RUNTIME.keySet());
+        if (format.equals("wpk")) {
+            if (!incoming.renameTo(new File(staged, WorkshopPackage.SOURCE_FILE))) throw new IOException("无法保留工坊底包");
+        } else if (!incoming.delete()) throw new IOException("无法清理临时模型包");
         return session;
-    }
-
-    private JSONObject loadViewerRole(ZipSource source, File folder, JSONObject workshop) throws Exception {
-        JSONObject manifest = null;
-        if (source.has("manifest.json")) {
-            try { manifest = source.object("manifest.json"); }
-            catch (IOException | JSONException ignored) { /* Third-party LPK manifests are not used. */ }
-        }
-        if (manifest != null && MobileRolePackage.FORMAT.equals(manifest.optString("format"))) {
-            return loadMobileRole(source, manifest, folder, true);
-        }
-        return ViewerPackage.loadLpk(source, folder, workshop);
-    }
-
-    private JSONObject loadMobileRole(ZipSource source, JSONObject manifest, File folder, boolean lpk) throws Exception {
-        JSONObject session = MobileRolePackage.extract(source, manifest, folder, lpk);
-        Set<String> runtimes = source.has("runtime/" + CORE2) ? RUNTIME.keySet() : Set.of(CORE3);
-        installRuntime(source, "runtime/", runtimes);
-        return session;
-    }
-
-    static JSONObject prepareIndexed(Source source, String prefix, File folder, String entry) throws Exception {
-        JSONObject manifest = source.object(prefix + "manifest.json");
-        JSONObject hashes = manifest.getJSONObject("files_sha256");
-        String panel = source.has(prefix + "Preview/library.json") ? "Preview" : "ControlPanel";
-        String index = panel + "/library.json";
-        JSONArray library = new JSONArray(source.text(prefix + index));
-        if (library.length() != 1) throw new IOException("请选择 BandoriLove 单角色包");
-        JSONObject role = library.getJSONObject(0);
-        String identity = role.getString("id");
-        if (!identity.matches("[A-Za-z0-9_-]{1,80}")) throw new IOException("角色编号无效");
-        String catalogName = panel + "/data/" + identity + ".json";
-        JSONObject catalog = source.object(prefix + catalogName);
-        String parent = role.getString("entry");
-        JSONArray costumes = catalog.getJSONArray("costumes");
-        if (!identity.equals(catalog.getString("id")) || !".".equals(catalog.getString("directory"))
-                || !parent.equals(catalog.getString("entry")) || costumes.length() == 0) {
-            throw new IOException("角色索引无效");
-        }
-        if (entry != null && !entry.equals(parent)) throw new IOException("请选择父模型 " + parent);
-        Set<String> files = new LinkedHashSet<>();
-        files.add(index);
-        files.add(catalogName);
-        addModel(files, parent);
-        for (int i = 0; i < costumes.length(); i++) addModel(files, costumes.getJSONObject(i).getString("file"));
-        for (Iterator<String> keys = hashes.keys(); keys.hasNext();) {
-            String file = keys.next();
-            if (file.startsWith("assets/") && MEDIA.contains(extension(file))) files.add(safe(file));
-        }
-        long budget = MAX_BYTES;
-        for (String file : files) {
-            try (InputStream input = source.open(prefix + file)) {
-                budget -= copy(input, new File(folder, file), budget, hashes.getString(file));
-            }
-        }
-        return new JSONObject().put("catalog", catalog).put("limited", false);
-    }
-
-    private void requireRuntime(JSONObject session) throws Exception {
-        JSONArray costumes = session.getJSONObject("catalog").getJSONArray("costumes");
-        for (int i = 0; i < costumes.length(); i++) {
-            if (!costumes.getJSONObject(i).getBoolean("cubism3") && runtime(CORE2) == null) {
-                throw new IOException("该模型使用经典 Cubism 2，请先导入一次含运行库的 BandoriLove 角色包");
-            }
-        }
-        if (runtime(CORE3) != null) return;
-        byte[] data;
-        javax.net.ssl.HttpsURLConnection connection = (javax.net.ssl.HttpsURLConnection)
-                new java.net.URL(CORE3_URL).openConnection();
-        connection.setConnectTimeout(8_000);
-        connection.setReadTimeout(8_000);
-        connection.setInstanceFollowRedirects(false);
-        try {
-            if (connection.getResponseCode() != 200) throw new IOException("HTTP " + connection.getResponseCode());
-            try (InputStream source = connection.getInputStream()) {
-                data = readBytes(source, RUNTIME_LIMIT);
-            }
-        } catch (IOException error) {
-            throw new IOException("无法下载 Live2D 官方运行库。请联网后重试，或导入一次完整角色包。", error);
-        } finally {
-            connection.disconnect();
-        }
-        if (!CORE3_DOWNLOAD_SHA.equals(hex(MessageDigest.getInstance("SHA-256").digest(data)))) {
-            throw new IOException("Live2D 官方运行库版本已变化。可导入完整角色包使用随包运行库。");
-        }
-        saveRuntime(CORE3, data);
-    }
-
-    private void installRuntime(Source source, String directory, Set<String> names) throws Exception {
-        Map<String, byte[]> scripts = new LinkedHashMap<>();
-        for (String name : names) {
-            byte[] data = source.bytes(directory + name, RUNTIME_LIMIT);
-            if (!hex(MessageDigest.getInstance("SHA-256").digest(data)).equals(RUNTIME.get(name))) {
-                throw new IOException("角色包的 Live2D 网页运行库版本不受支持");
-            }
-            scripts.put(name, data);
-        }
-        for (Map.Entry<String, byte[]> script : scripts.entrySet()) {
-            saveRuntime(script.getKey(), script.getValue());
-        }
-    }
-
-    private void saveRuntime(String name, byte[] data) throws IOException {
-        mkdir(runtimes);
-        File out = new File(runtimes, name);
-        if (out.isFile() && Arrays.equals(java.nio.file.Files.readAllBytes(out.toPath()), data)) return;
-        android.util.AtomicFile atomic = new android.util.AtomicFile(out);
-        FileOutputStream output = atomic.startWrite();
-        try {
-            output.write(data);
-            atomic.finishWrite(output);
-        } catch (IOException error) {
-            atomic.failWrite(output);
-            throw error;
-        }
-    }
-
-    static JSONObject plain(Source source, String entry, File folder, String name) throws Exception {
-        JSONObject model = source.object(entry);
-        boolean modern = model.has("FileReferences");
-        JSONObject refs = modern ? model.getJSONObject("FileReferences") : model;
-        JSONObject preview = new JSONObject();
-        Set<String> assets = new LinkedHashSet<>();
-        String mocKey = modern ? "Moc" : "model";
-        String texturesKey = modern ? "Textures" : "textures";
-        preview.put(mocKey, reference(refs.getString(mocKey), assets, modern ? Set.of("moc3") : Set.of("moc")));
-        JSONArray textures = refs.getJSONArray(texturesKey);
-        if (textures.length() == 0) throw new IOException("模型缺少贴图");
-        JSONArray usable = new JSONArray();
-        for (int i = 0; i < textures.length(); i++) {
-            usable.put(reference(textures.getString(i), assets, Set.of("png", "jpg", "jpeg", "webp")));
-        }
-        preview.put(texturesKey, usable);
-        for (String key : modern ? List.of("Physics", "Pose") : List.of("physics", "pose")) {
-            if (refs.has(key)) preview.put(key, reference(refs.getString(key), assets, Set.of("json")));
-        }
-        long budget = MAX_BYTES;
-        for (String path : assets) {
-            try (InputStream input = source.open(path)) {
-                budget -= copy(input, new File(folder, "plain/" + path), budget, null);
-            }
-        }
-        String title = name == null ? entry.replaceFirst("(?i)(?:\\.model3?)?\\.json$", "") : name;
-        return renderOnly(folder, title, modern, preview);
     }
 
     static JSONObject renderOnly(File folder, String title, boolean modern, JSONObject preview) throws Exception {
@@ -426,33 +674,11 @@ final class ModelStore {
                 ? new JSONObject().put("Version", 3).put("FileReferences", preview) : preview);
         JSONObject costume = new JSONObject().put("id", 1).put("name", title).put("file", file)
                 .put("cubism3", modern);
-        JSONObject catalog = new JSONObject().put("name", title).put("game", "Live2D")
+        boolean spine = preview.optInt("type") == 9;
+        if (spine) costume.put("spine", true);
+        JSONObject catalog = new JSONObject().put("name", title).put("game", spine ? "Spine" : "Live2D")
                 .put("costumes", new JSONArray().put(costume));
         return new JSONObject().put("catalog", catalog).put("limited", true);
-    }
-
-    static String rolePrefix(ZipSource zip) throws IOException {
-        List<String> manifests = new ArrayList<>();
-        for (String file : zip.entries()) {
-            if (file.equals("manifest.json") || file.matches("[^/]+/manifest\\.json")) manifests.add(file);
-        }
-        if (manifests.size() != 1) {
-            throw new IOException("请选择 BandoriLove 单角色 ZIP。第三方模型请选择 LPK 或 WPK。");
-        }
-        String manifest = manifests.get(0);
-        return manifest.substring(0, manifest.length() - "manifest.json".length());
-    }
-
-    private static void addModel(Set<String> names, String name) throws IOException {
-        if (name.contains("/") || !modelJson(name)) throw new IOException("角色模型路径无效");
-        names.add(safe(name));
-    }
-
-    private static String reference(String value, Set<String> assets, Set<String> extensions) throws IOException {
-        String file = relative(value);
-        if (!extensions.contains(extension(file))) throw new IOException("不支持的模型资源：" + file);
-        assets.add(file);
-        return file;
     }
 
     static boolean modelJson(String name) {
@@ -513,9 +739,13 @@ final class ModelStore {
     }
 
     static void writeJson(File file, JSONObject value) throws IOException {
+        writeText(file, value.toString());
+    }
+
+    static void writeText(File file, String value) throws IOException {
         mkdir(file.getParentFile());
         try (FileOutputStream output = new FileOutputStream(file)) {
-            output.write(value.toString().getBytes(StandardCharsets.UTF_8));
+            output.write(value.getBytes(StandardCharsets.UTF_8));
         }
     }
 
@@ -541,7 +771,7 @@ final class ModelStore {
         @Override public abstract void close() throws IOException;
     }
 
-    private static byte[] readBytes(InputStream stream, int max) throws IOException {
+    static byte[] readBytes(InputStream stream, int max) throws IOException {
         ByteArrayOutputStream result = new ByteArrayOutputStream();
         byte[] buffer = new byte[32768];
         for (int count; (count = stream.read(buffer)) != -1;) {
@@ -554,20 +784,27 @@ final class ModelStore {
     static final class ZipSource extends Source {
         private final ZipFile zip;
         private final Map<String, ZipEntry> entries = new LinkedHashMap<>();
+        boolean invalidConfiguration;
         ZipSource(File file) throws IOException {
             zip = new ZipFile(file);
             Set<String> seen = new HashSet<>();
             try {
+                int count = 0;
                 for (Enumeration<? extends ZipEntry> parts = zip.entries(); parts.hasMoreElements();) {
                     ZipEntry member = parts.nextElement();
                     String name = member.getName();
-                    if (member.isDirectory()) {
-                        safe(name.substring(0, name.length() - 1));
+                    if (++count > 20_000) throw new IOException("模型包文件过多");
+                    try {
+                        if (member.isDirectory()) {
+                            safe(name.substring(0, name.length() - 1));
+                            continue;
+                        }
+                        safe(name);
+                        if (!seen.add(name.toLowerCase(Locale.ROOT))) throw new IOException("模型包包含重名文件");
+                    } catch (IOException invalid) {
+                        if (!configurationPath(name)) throw invalid;
+                        invalidConfiguration = true;
                         continue;
-                    }
-                    safe(name);
-                    if (seen.size() >= 20000 || !seen.add(name.toLowerCase(Locale.ROOT))) {
-                        throw new IOException("模型包包含重名或过多文件");
                     }
                     entries.put(name, member);
                 }
@@ -577,6 +814,21 @@ final class ModelStore {
             }
         }
         Set<String> entries() { return entries.keySet(); }
+        static boolean configurationPath(String name) {
+            String path = "/" + name.toLowerCase(Locale.ROOT);
+            return path.contains("/lovepetconfig/") || path.contains("/lovepetcontrol/");
+        }
+        ZipEntry publicEntry(String name, String outputName, boolean stored) throws IOException {
+            ZipEntry original = entries.get(name);
+            if (original == null) throw new IOException("模型包缺少文件：" + name);
+            ZipEntry result = new ZipEntry(outputName);
+            if (stored) {
+                result.setMethod(ZipEntry.STORED);
+                result.setSize(original.getSize());
+                result.setCrc(original.getCrc());
+            }
+            return result;
+        }
         @Override boolean has(String name) { return entries.containsKey(name); }
         @Override InputStream open(String name) throws IOException {
             ZipEntry member = entries.get(name);

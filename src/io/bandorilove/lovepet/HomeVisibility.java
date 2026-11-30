@@ -35,13 +35,15 @@ final class HomeVisibility implements AutoCloseable {
     private final PowerManager power;
     private final KeyguardManager keyguard;
     private final UsageStatsManager usage;
+    private final Set<String> selectedApps;
     private long lastQuery;
     private long panelRemovedAt;
     private boolean shown;
     private volatile boolean closed;
 
-    HomeVisibility(Context context, Consumer<Boolean> onChange) {
+    HomeVisibility(Context context, Set<String> selectedApps, Consumer<Boolean> onChange) {
         this.context = context;
+        this.selectedApps = selectedApps;
         this.onChange = onChange;
         panel = new ComponentName(context, MainActivity.class);
         power = context.getSystemService(PowerManager.class);
@@ -119,6 +121,12 @@ final class HomeVisibility implements AutoCloseable {
             else resumed.remove(activity);
         }
         if (resumed.isEmpty() || !power.isInteractive() || keyguard.isKeyguardLocked()) return false;
+        if (selectedApps != null) {
+            for (ComponentName activity : resumed) {
+                if (selectedApps.contains(activity.getPackageName())) return true;
+            }
+            return false;
+        }
         ResolveInfo launcher = context.getPackageManager().resolveActivity(home, PackageManager.MATCH_DEFAULT_ONLY);
         if (launcher == null || launcher.activityInfo == null) return false;
         for (ComponentName activity : resumed) {

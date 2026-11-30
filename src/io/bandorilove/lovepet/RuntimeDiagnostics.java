@@ -22,10 +22,11 @@ final class RuntimeDiagnostics {
         MODEL_LIBRARY, WALLPAPER_CHANGE, PLAYBACK_ERROR, SCENE_ERROR, QUICK_SETTINGS, PET_SERVICE
     }
 
-    private static final String SUMMARY_PREFIX = "BandoriLovePet:";
+    private static final String SUMMARY_PREFIX = "LuvPet:";
+    private static final String LEGACY_SUMMARY_PREFIX = "BandoriLovePet:";
 
     static void event(Context context, Area area, String message) {
-        DesktopRuntime.write(context, key(area), date(System.currentTimeMillis()) + "  " + message);
+        DesktopState.write(context, key(area), date(System.currentTimeMillis()) + "  " + message);
     }
 
     static void petServiceEvent(Context context, String message) {
@@ -149,7 +150,7 @@ final class RuntimeDiagnostics {
     }
 
     private static void last(StringBuilder result, Context context, String label, Area area) {
-        String event = DesktopRuntime.read(context, key(area));
+        String event = DesktopState.read(context, key(area));
         row(result, label, event == null ? "暂无记录" : event);
     }
 
@@ -170,6 +171,7 @@ final class RuntimeDiagnostics {
                 if (bytes == null) continue;
                 String summary = new String(bytes, StandardCharsets.UTF_8);
                 if (summary.startsWith(SUMMARY_PREFIX)) summary = summary.substring(SUMMARY_PREFIX.length());
+                else if (summary.startsWith(LEGACY_SUMMARY_PREFIX)) summary = summary.substring(LEGACY_SUMMARY_PREFIX.length());
                 else if (!summary.equals("收到最近任务移除回调") && !summary.equals("桌宠渲染进程退出")) continue;
                 row(result, "退出前状态", summary);
             }

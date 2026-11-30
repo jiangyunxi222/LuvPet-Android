@@ -27,10 +27,14 @@ import android.widget.FrameLayout;
 
 import org.json.JSONObject;
 
+import java.io.File;
+
 public final class PetService extends Service {
     private static final String NOTIFICATION_CHANNEL = "pet-runtime";
     private static final String STOP = "io.bandorilove.lovepet.STOP_PET";
     private static final String HOME_ONLY = "homeOnly";
+    private static final String SELECTED_APPS = "selected-apps";
+    private static final String SELECTED_APPS_ENABLED = "selected-apps-enabled";
     private static final long CROP_SETTLE_DELAY_MS = 500;
     private static final long SHOW_FADE_MS = 150;
     private static final long RENDERER_RECOVERY_INTERVAL_MS = 15_000;
@@ -39,6 +43,7 @@ public final class PetService extends Service {
             | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
     private static volatile PetService active;
     private PetWeb player;
+    private File placementModel;
     private WindowManager window;
     private DisplayManager displays;
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -77,6 +82,7 @@ public final class PetService extends Service {
     private boolean wantedVisible;
     private boolean settingsOpen;
     private volatile boolean visible;
+    private volatile boolean placementLocked;
     private long nextRendererRecoveryAt;
     private boolean rendererRecovering;
     private String stopEvent = "服务收到停止回调";
@@ -86,15 +92,48 @@ public final class PetService extends Service {
         PetService current = active;
         return current != null && current.visible;
     }
+
+    static boolean placementLocked() {
+        PetService current = active;
+        return current != null && current.placementLocked;
+    }
+
+    static void setPlacementLocked(boolean locked) {
+        PetService current = active;
+        if (current == null || current.placementLocked == locked) return;
+        current.placementLocked = locked;
+        current.container.cancelGesture();
+        current.player.updatePlacementLock(locked);
+        current.player.afterVisualState(current::updateWindowCrop);
+    }
     static boolean homeOnly(Context context) {
-        String shared = DesktopRuntime.read(context, HOME_ONLY);
+        String shared = DesktopState.read(context, HOME_ONLY);
         if (shared != null) return Boolean.parseBoolean(shared);
         return context.getSharedPreferences("overlay", MODE_PRIVATE).getBoolean(HOME_ONLY, false);
     }
     static void setHomeOnly(Context context, boolean homeOnly) {
-        DesktopRuntime.write(context, HOME_ONLY, Boolean.toString(homeOnly));
+        DesktopState.write(context, SELECTED_APPS_ENABLED, "false");
+        DesktopState.write(context, HOME_ONLY, Boolean.toString(homeOnly));
         DesktopRuntime.flag("placement", homeOnly);
         MainActivity.petChanged();
+    }
+    static boolean selectedAppsEnabled(Context context) {
+        return "true".equals(DesktopState.read(context, SELECTED_APPS_ENABLED));
+    }
+    static String selectedApps(Context context) {
+        String value = DesktopState.read(context, SELECTED_APPS);
+        return value == null ? "[]" : value;
+    }
+    static boolean setSelectedApps(Context context, org.json.JSONArray apps) {
+        if (apps.length() == 0 || !HomeVisibility.hasUsageAccess(context)) return false;
+        if (!DesktopState.write(context, SELECTED_APPS, apps.toString())
+                || !DesktopState.write(context, HOME_ONLY, "false")
+                || !DesktopState.write(context, SELECTED_APPS_ENABLED, "true")) return false;
+        new Handler(Looper.getMainLooper()).post(() -> {
+            DesktopRuntime.flag("placement", false);
+            MainActivity.petChanged();
+        });
+        return true;
     }
     static void applyHomeOnly(boolean homeOnly) {
         PetService current = active;
@@ -110,6 +149,26 @@ public final class PetService extends Service {
     @Override public void onCreate() {
         super.onCreate();
         DesktopRuntime.initialize(this);
+    }
+
+    static PetService startHomeTouchGaze(float x, float y) {
+        PetService current = active;
+        if (current == null || !current.visible || !current.container.gazeEnabled || current.container.gazing
+                || current.touchRegion.contains((int) x, (int) y)) return null;
+        current.container.homeGazing = true;
+        current.updateHomeTouchGaze(x, y);
+        return current;
+    }
+
+    void updateHomeTouchGaze(float x, float y) {
+        if (active == this && visible && container.homeGazing) player.touchGaze(x - canvasX, y - canvasY);
+    }
+
+    void endHomeTouchGaze(boolean hold) {
+        if (active != this || !container.homeGazing) return;
+        container.homeGazing = false;
+        if (hold) player.releaseDesktopGaze();
+        else player.resetTouchGaze();
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int id) {
@@ -167,6 +226,7 @@ public final class PetService extends Service {
         readScreenBounds();
         frame = overlayFrame();
         player = createPlayer(overlay);
+        placementModel = new ModelStore(this).active();
         resetPlacement();
         container = new DragFrame(overlay);
         attachPlayerView();
@@ -384,8 +444,16 @@ public final class PetService extends Service {
             homeVisibility.close();
             homeVisibility = null;
         }
-        setVisible(!homeOnly);
-        if (homeOnly) homeVisibility = new HomeVisibility(this, this::setVisible);
+        boolean selected = selectedAppsEnabled(this);
+        setVisible(!homeOnly && !selected);
+        if (selected) {
+            java.util.Set<String> apps = new java.util.HashSet<>();
+            try {
+                org.json.JSONArray list = new org.json.JSONArray(selectedApps(this));
+                for (int index = 0; index < list.length(); index++) apps.add(list.getString(index));
+            } catch (org.json.JSONException ignored) { }
+            homeVisibility = new HomeVisibility(this, apps, this::setVisible);
+        } else if (homeOnly) homeVisibility = new HomeVisibility(this, null, this::setVisible);
     }
 
     private void setVisible(boolean show) {
@@ -398,7 +466,9 @@ public final class PetService extends Service {
         boolean show = wantedVisible && !settingsOpen;
         if (visible == show) return;
         visible = show;
-        if (!show && (container.moving() || container.capturingModelTouches)) container.cancelGesture();
+        if (!show) endHomeTouchGaze(false);
+        if (!show && (container.moving() || container.capturingModelTouches || container.gazing)) container.cancelGesture();
+        else if (!show) container.endGaze(false);
         container.animate().cancel();
         container.setAlpha(show && hasSilhouette && !rendererRecovering ? 0f : 1f);
         container.setVisibility(show ? View.VISIBLE : View.INVISIBLE);
@@ -542,12 +612,30 @@ public final class PetService extends Service {
 
     static void refresh() {
         PetService current = active;
-        if (current != null && current.player != null) current.player.refresh();
+        if (current == null || current.player == null) return;
+        File model = new ModelStore(current).active();
+        if (model != null && !model.equals(current.placementModel)) {
+            current.placementModel = model;
+            current.container.cancelGesture();
+            current.resetPlacement();
+            current.container.finishPlacement();
+        }
+        current.player.refresh();
     }
 
     static void updateCaptions(boolean enabled) {
         PetService current = active;
         if (current != null && current.player != null) current.player.updateCaptionCards(enabled);
+    }
+
+    static void updateGaze(boolean enabled) {
+        PetService current = active;
+        if (current == null || current.container == null) return;
+        current.container.gazeEnabled = enabled;
+        if (!enabled) {
+            current.endHomeTouchGaze(false);
+            current.container.endGaze(false);
+        }
     }
 
     static void updateTheme() {
@@ -558,6 +646,11 @@ public final class PetService extends Service {
     static void updateTouchMenu(boolean enabled, boolean thirdParty) {
         PetService current = active;
         if (current != null && current.player != null) current.player.updateTouchMenu(enabled, thirdParty);
+    }
+
+    static void updateNativeMenu(boolean enabled) {
+        PetService current = active;
+        if (current != null && current.player != null) current.player.updateNativeMenu(enabled);
     }
 
     private final class DragFrame extends FrameLayout {
@@ -571,6 +664,9 @@ public final class PetService extends Service {
         private boolean pinching;
         private boolean keepPinchCrop;
         private boolean controlsGesture;
+        private boolean gazeEnabled;
+        private boolean gazing;
+        private boolean homeGazing;
         private boolean ignoreUntilDown;
         private int firstFinger;
         private int secondFinger;
@@ -592,6 +688,7 @@ public final class PetService extends Service {
         DragFrame(Context context) {
             super(context);
             slop = ViewConfiguration.get(context).getScaledTouchSlop();
+            gazeEnabled = player.wallpaperGazeEnabled();
         }
 
         private boolean moving() { return dragging || pinching || threeFinger != null; }
@@ -640,6 +737,7 @@ public final class PetService extends Service {
 
         private void cancelGesture() {
             flushRotation();
+            endGaze(false);
             if (moving()) player.desktopGesture(false, false);
             dragging = pinching = controlsGesture = false;
             twoFinger = threeFinger = null;
@@ -651,9 +749,18 @@ public final class PetService extends Service {
             ignoreUntilDown = true;
         }
 
+        private void endGaze(boolean keepBriefly) {
+            if (keepBriefly && !gazing) return;
+            gazing = false;
+            if (keepBriefly) player.releaseDesktopGaze();
+            else player.resetTouchGaze();
+        }
+
         @Override public boolean dispatchTouchEvent(MotionEvent event) {
             int action = event.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN) {
+                endHomeTouchGaze(false);
+                if (gazing) endGaze(false);
                 main.removeCallbacks(settleWindowCrop);
                 if (moving() || capturingModelTouches) {
                     cancelGesture();
@@ -667,11 +774,18 @@ public final class PetService extends Service {
                 startY = event.getRawY();
                 windowX = canvasX;
                 windowY = canvasY;
-                if (desktopRotation != 0 && !controlsGesture) {
+                if (gazeEnabled && !controlsGesture) {
+                    gazing = true;
+                    player.touchGaze(startX - canvasX, startY - canvasY);
+                } else player.resetTouchGaze();
+                if (!placementLocked && desktopRotation != 0 && !controlsGesture) {
                     capturingModelTouches = true;
                     pushTouchRegion();
                 }
             } else if (ignoreUntilDown && action != MotionEvent.ACTION_CANCEL) return true;
+            if (action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                endGaze(action == MotionEvent.ACTION_UP);
+            }
             boolean clearContactArea = (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL)
                     && capturingModelTouches;
             if (clearContactArea) capturingModelTouches = false;
@@ -680,6 +794,12 @@ public final class PetService extends Service {
                 if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                     controlsGesture = false;
                     scheduleCropSettle();
+                }
+                return super.dispatchTouchEvent(event);
+            }
+            if (placementLocked) {
+                if (gazing && action == MotionEvent.ACTION_MOVE) {
+                    player.touchGaze(event.getRawX() - canvasX, event.getRawY() - canvasY);
                 }
                 return super.dispatchTouchEvent(event);
             }
@@ -722,6 +842,7 @@ public final class PetService extends Service {
                     player.desktopGesture(true, false);
                 }
                 if (dragging) place(windowX + Math.round(dx), windowY + Math.round(dy), canvasWidth);
+                if (gazing) player.touchGaze(event.getRawX() - canvasX, event.getRawY() - canvasY);
             }
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                 finishResetTap(twoFinger, event);
